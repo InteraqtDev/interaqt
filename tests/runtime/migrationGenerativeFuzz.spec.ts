@@ -664,13 +664,14 @@ describe('migration generative fuzz (random schema pair + data -> migrate vs ful
     }, 300000)
 })
 
-// ---------- 已知缺陷的可执行登记（基础池 1–499 的 kill-resume 种子 178 / 230 / 368）----------
-// beginMigration 先取得迁移锁，再写 `__interaqt_migration_log` 的 pending 行。后一步失败时
-// beginMigration 抛错、migrationRun 仍为 undefined，Controller.migrate 的 catch 只在
-// migrationRun 存在时调用 finishMigration（唯一的释放路径），锁因此留在一个没有日志行的
+// ---------- 确定性回归：迁移锁泄漏（基础池 1–499 的 kill-resume 种子 178 / 230 / 368）----------
+// beginMigration 先取得迁移锁，再写 `__interaqt_migration_log` 的 pending 行。v4.14.1 及更早版本
+// 在后一步失败时 beginMigration 抛错、migrationRun 仍为 undefined，Controller.migrate 的 catch
+// 只在 migrationRun 存在时调用 finishMigration（唯一的释放路径），锁因此留在一个没有日志行的
 // migrationId 上，之后每次 migrate 都报 "Migration is already running"。
-// 种子 178 / 230 在 main 的原始 fuzz 文件上同样失败；368 是 ScopedSequence 轴使 DB 调用数
-// 后移后新落到这次写入上的种子。修复 PR 把下方 test.fails 改为 test。
+// 种子 178 / 230 在加入 ScopedSequence 轴之前的 fuzz 文件上同样失败；368 是该轴使 DB 调用数
+// 后移后新落到这次写入上的种子。修复后 beginMigration 在写日志失败时释放刚取得的锁。
+// 按调用位置穷举的故障扫描见 migrationBookkeepingFaults.spec.ts；本组钉住 fuzz 发现它的形态。
 async function migrateAfterFaultOnMigrationLogInsert() {
     const inner = new PGLiteDB()
     let armed = false
@@ -714,14 +715,14 @@ async function migrateAfterFaultOnMigrationLogInsert() {
     return { inner, firstError, lockRows, makeV2 }
 }
 
-describe('known-broken pins from migration-fuzz findings', () => {
+describe('deterministic regressions: migration lock leak on a failed log insert (seeds 178 / 230 / 368)', () => {
     test('a fault on the migration log insert makes the first migrate reject with that fault', async () => {
         const { inner, firstError } = await migrateAfterFaultOnMigrationLogInsert()
         expect(String(firstError)).toContain('[fault-injection] simulated failure writing the migration log')
         await inner.close()
     }, 60000)
 
-    test.fails('beginMigration releases the lock when the migration log insert fails, so the next migrate converges', async () => {
+    test('beginMigration releases the lock when the migration log insert fails, so the next migrate converges', async () => {
         const { inner, lockRows, makeV2 } = await migrateAfterFaultOnMigrationLogInsert()
         expect(lockRows).toEqual([])
         const second = makeV2()

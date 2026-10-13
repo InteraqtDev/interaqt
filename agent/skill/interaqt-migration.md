@@ -478,7 +478,18 @@ Resume is keyed by both `modelHash` and `approvedDiffHash`, so the same model wi
 
 Schema DDL, verification, post-recompute constraints, and manifest write use operation-log markers. Computation rebuild resume is phase-level, not per-computation checkpoint.
 
-If a migration process crashes while holding the bookkeeping lock, later runs fail with `Migration is already running: <id>`. After confirming no migration is actually running, call `controller.forceReleaseMigrationLock()` and retry; the failed run is then resumed through the normal resume path.
+`migrate()` holds the bookkeeping lock from the start of the run until the run ends:
+
+- **Success.** The success record and the lock release commit in the same transaction as the manifest.
+- **Failure in the process.** When `migrate()` throws, it records the run as failed and releases the lock before the error reaches the caller. This also holds when recording the failure fails. The error the caller sees is the original cause, and any bookkeeping failure is appended to its message.
+
+A held lock therefore means one of three things:
+
+- A migration is running.
+- The migrating process died.
+- The database could not run the release statement. The error then says `Could not release the migration lock held by <id>`.
+
+In each case, later runs fail with `Migration is already running: <id>`. After confirming no migration is actually running, call `controller.forceReleaseMigrationLock()` and retry; the failed run is then resumed through the normal resume path.
 
 ---
 
@@ -518,7 +529,11 @@ The approved diff references an async completion handler, but `migrate({ handler
 
 ### `Migration is already running`
 
-Another process holds the migration lock, or a previous migration crashed without releasing it. Confirm no migration is running, then call `controller.forceReleaseMigrationLock()` and retry.
+Another process holds the migration lock, a previous migration process died without releasing it, or an earlier `migrate()` reported `Could not release the migration lock`. A `migrate()` call that fails with any other error has already released its lock. Confirm no migration is running, then call `controller.forceReleaseMigrationLock()` and retry.
+
+### `The migration is committed ..., but recording its completion failed`
+
+The schema, data and manifest are migrated; only the final bookkeeping write failed. Do not retry the migration. `controller.setup()` works with the migrated database.
 
 ### `physical-path-move`
 

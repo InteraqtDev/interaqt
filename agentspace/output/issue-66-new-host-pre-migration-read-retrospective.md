@@ -65,6 +65,8 @@ issue #55 的复盘已经把「可删除记录类型在源 schema 中的存在�
 
 敏感性证据：把 `readManifestRecords` 退回 v4.14.0 的形态（去掉 `sourceSchemaContainsRecord` 判定）后，默认种子池 1–6 中的种子 3、5、6 失败（`relation "MgS<n>SqH" does not exist`）；让 `seedScopedSequenceInitializers` 跳过播种后，种子 1、2 在预言机 7d 失败（含一个 kill-resume 种子）。在新轴下，夜间配置（种子 1–60、`FUZZ_MIG_OPS=14`）全部通过；基础池 1–499（默认 `FUZZ_MIG_OPS=12`）中 496 个种子通过，3 个 kill-resume 种子（178、230、368）失败。
 
-这 3 个失败是迁移锁泄漏这一已有缺陷，与新轴无关：`beginMigration` 先取得迁移锁，再写 `__interaqt_migration_log` 的 pending 行；注入的故障恰好落在这次写入上时，`beginMigration` 抛错，`migrationRun` 仍为 undefined，`Controller.migrate` 的 catch 不调用 `finishMigration`（唯一的释放路径），锁留在一个没有日志行的 migrationId 上，恢复时的 `migrate` 报 "Migration is already running"。三个种子的故障点都已确认在 `MonoSystem.ts` 的这次写入上。种子 178、230 在 main 的原始 fuzz 文件上同样失败；368 是新轴使 DB 调用数后移后新落到这次写入上的种子。该缺陷以可执行登记钉住：`migrationGenerativeFuzz.spec.ts` 的 "known-broken pins from migration-fuzz findings" 组（一条前置条件 `test`，一条编码机理的 `test.fails`）；临时加入「写日志失败时释放锁」后，`test.fails` 一条转为通过，三个种子也通过。修复作为单独的 `fix(migration)` 变更处理。
+这 3 个失败是迁移锁泄漏这一已有缺陷，与新轴无关：`beginMigration` 先取得迁移锁，再写 `__interaqt_migration_log` 的 pending 行；注入的故障恰好落在这次写入上时，`beginMigration` 抛错，`migrationRun` 仍为 undefined，`Controller.migrate` 的 catch 不调用 `finishMigration`（唯一的释放路径），锁留在一个没有日志行的 migrationId 上，恢复时的 `migrate` 报 "Migration is already running"。三个种子的故障点都已确认在 `MonoSystem.ts` 的这次写入上。种子 178、230 在 main 的原始 fuzz 文件上同样失败；368 是新轴使 DB 调用数后移后新落到这次写入上的种子。该缺陷以可执行登记钉住：`migrationGenerativeFuzz.spec.ts` 的 "known-broken pins from migration-fuzz findings" 组（一条前置条件 `test`，一条编码机理的 `test.fails`）；临时加入「写日志失败时释放锁」后，`test.fails` 一条转为通过，三个种子也通过。
+
+该缺陷已在随后的 `fix(migration)` 变更中修复（复盘见 `migration-lock-leak-retrospective.md`）：`beginMigration` 在写日志失败时释放刚取得的锁，成功记账与释放移入 manifest 所在的迁移事务。登记组改为确定性回归（`test.fails` 改为 `test`），种子 178、230、368 在修复后通过。
 
 仍未进生成域的格：SQLite 与真实 PostgreSQL 驱动（迁移 fuzz 只跑 PGLite）、relation 宿主 × initializeFrom、ScopedSequence 的 `match` 过滤。

@@ -59,6 +59,7 @@ import {
     hashMigrationDiff,
     MigrationBaselineError,
     MigrationDiffFile,
+    MigrationError,
     MigrationManifest,
     MigrationOptions,
     MigrationPhase,
@@ -242,6 +243,10 @@ const postCommitPhaseFailures = new WeakMap<DispatchResponse, PostCommitPhaseFai
 
 function notRunPostCommitPhase(): PostCommitPhase {
     return { status: 'notRun', failures: [] }
+}
+
+function errorMessageOf(error: unknown) {
+    return error instanceof Error ? error.message : String(error)
 }
 
 function recordPostCommitPhaseFailure(result: DispatchResponse, name: string, error: unknown): void {
@@ -1054,6 +1059,7 @@ export class Controller {
             beginMigration?: (modelHash: string, approvedDiffHash?: string, approvedDiffSummary?: unknown, decisionCount?: number) => Promise<MigrationRunState>
             updateMigrationPhase?: (migrationId: string, phase: Exclude<MigrationPhase, 'pending' | 'succeeded' | 'failed'>) => Promise<void>
             finishMigration?: (migrationId: string, status: 'succeeded' | 'failed', error?: unknown) => Promise<void>
+            completeMigration?: (migrationId: string) => Promise<void>
             isMigrationOperationComplete?: (migrationId: string | undefined, operationKey: string) => Promise<boolean>
             markMigrationOperationComplete?: (migrationId: string | undefined, operationKey: string) => Promise<void>
         }
@@ -1149,6 +1155,8 @@ export class Controller {
         }
 
         let migrationRun: MigrationRunState | undefined
+        // 迁移事务（manifest 写入）是否已提交。提交之后的失败不能再记成 failed。
+        let committed = false
         const reached = (phase: MigrationPhase, target: MigrationPhase) => {
             const order: MigrationPhase[] = ['pending', 'schema-applied', 'computation-applied', 'constraints-applied', 'manifest-written', 'succeeded']
             return order.indexOf(phase) >= order.indexOf(target)
@@ -1212,14 +1220,38 @@ export class Controller {
                         await migrationSystem.markMigrationOperationComplete?.(migrationRun?.id, manifestOperationKey)
                     }
                     if (migrationRun) await migrationSystem.updateMigrationPhase?.(migrationRun.id, 'manifest-written')
+                    // CAUTION 成功状态与锁的释放和 manifest 在同一个事务里提交：提交之后不再有任何
+                    //  簿记写入，「迁移已提交但日志未记成功 / 锁未释放」的中间态不存在。此前它们在提交后
+                    //  单独执行，失败时会被下面的 catch 记成 failed（与已提交的数据库矛盾）。
+                    if (migrationRun && migrationSystem.completeMigration) await migrationSystem.completeMigration(migrationRun.id)
                 })
+                committed = true
+                if (migrationRun && !migrationSystem.completeMigration) await migrationSystem.finishMigration?.(migrationRun.id, 'succeeded')
+            } else {
+                // resume 了一次 manifest 已提交、但成功状态没有记下的运行（旧版本在提交后单独记账）。
+                committed = true
+                if (migrationRun) await migrationSystem.finishMigration?.(migrationRun.id, 'succeeded')
             }
-            // CAUTION 成功状态必须在 manifest 事务提交后立刻落账：此后数据库已经是迁移完成状态，
-            //  再把后续步骤（scheduler.setup）的失败记成 migration failed 会让日志与实际状态矛盾，
-            //  干扰 resume 判断。scheduler.setup 的失败单独向上抛出。
-            if (migrationRun) await migrationSystem.finishMigration?.(migrationRun.id, 'succeeded')
         } catch (error) {
-            if (migrationRun) await migrationSystem.finishMigration?.(migrationRun.id, 'failed', error)
+            if (committed) {
+                throw new MigrationError(
+                    `The migration is committed (schema, data and manifest are migrated), but recording its completion failed: ${errorMessageOf(error)}. ` +
+                    `Do not retry the migration; controller.setup() works with the migrated database. If later migrations report that a migration is already running, ` +
+                    `confirm that none is, then call controller.forceReleaseMigrationLock().`,
+                    { cause: error, migrationId: migrationRun?.id },
+                )
+            }
+            if (migrationRun) {
+                try {
+                    await migrationSystem.finishMigration?.(migrationRun.id, 'failed', error)
+                } catch (bookkeepingError) {
+                    // 原始失败才是调用方要处理的原因：簿记失败只能附加，不能替换它。
+                    throw new MigrationError(
+                        `${errorMessageOf(error)}\nRecording this failed migration also failed: ${errorMessageOf(bookkeepingError)}`,
+                        { cause: error, bookkeepingError, migrationId: migrationRun.id },
+                    )
+                }
+            }
             throw error
         }
         try {
