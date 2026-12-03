@@ -902,7 +902,7 @@ describeIfPostgres("PostgreSQL state graph mapping migration", () => {
 });
 
 // N-1 model acceptance (one2x-ai/mesh#2826) on real PostgreSQL: the catalog type reader uses
-// information_schema.columns.udt_name and resolves declared types with to_regtype, and the
+// pg_catalog type names and resolves declared types with to_regtype, and the
 // schema plan reads the live catalog over a pooled connection — PGLite does not cover the
 // PostgreSQL driver's 'INT GENERATED ALWAYS AS IDENTITY' row id or its 'INT' logical id.
 describeIfPostgres("PostgreSQL setup acceptModelHashes", () => {
@@ -1008,6 +1008,33 @@ describeIfPostgres("PostgreSQL migration-declared compatibility", () => {
     expect((await rollback.system.storage.find("AcceptProduct", undefined, undefined, ["*"])).map(row => row.name)).toEqual(["before"]);
     expect(setupLogs(infos)).toEqual([expect.objectContaining({ manifestMode: "declared-compatible", declaredModelHash: hashA, acceptedModelHash: hashB })]);
     await db.close();
+  });
+
+  test("a role without privileges on the model's tables reaches the same compatibility verdict as the owner", async () => {
+    const db = openDatabase("declared_restricted");
+    await installAcceptModel(db);
+    await migrateAcceptModel(db, { sku: true });
+    const role = "interaqt_restricted_reader";
+    await db.scheme(`DROP ROLE IF EXISTS ${role}`);
+    await db.scheme(`CREATE ROLE ${role} LOGIN PASSWORD 'restricted'`);
+    await db.scheme(`GRANT SELECT ON "__interaqt_migration_manifest" TO ${role}`);
+    // open() first connects to the default database; without an explicit one pg would pick the role's name.
+    const restrictedOptions = { ...dbOptions, user: role, password: "restricted", database: "postgres" };
+    const restricted = new PostgreSQLDB(`${process.env.INTERAQT_POSTGRES_DATABASE!}_declared_restricted`, restrictedOptions);
+    try {
+      // The role sees only the manifest table through information_schema, yet the product table is there:
+      // what exists must not depend on what the connecting role may touch.
+      const previousRelease = controllerFor(restricted);
+      const error = await captureError(previousRelease.setup(false));
+      expect(error.name).not.toBe("SchemaSupersetError");
+      // The attach goes on past the superset check; the missing privilege surfaces as PostgreSQL's own permission error.
+      expect(error.message).toMatch(/permission denied/);
+    } finally {
+      await restricted.close();
+      await db.scheme(`DROP OWNED BY ${role}`);
+      await db.scheme(`DROP ROLE ${role}`);
+      await db.close();
+    }
   });
 
   test("a migration adding constraints declares nothing; N-1 is refused with the reason; a legacy manifest keeps the 4.12.0 text", async () => {

@@ -399,7 +399,7 @@ export function createAcceptedConstraintMismatchMessage(details: string, count: 
 // mapToDBFieldType (or an extended property type), e.g. 'INT GENERATED ALWAYS AS IDENTITY',
 // 'SERIAL PRIMARY KEY', 'INT(2)', 'DOUBLE PRECISION'. Each dialect compares in the form its
 // catalog reports:
-// - PostgreSQL: pg_type.typname (information_schema.columns.udt_name); the declared type is
+// - PostgreSQL: pg_type.typname (pg_catalog; a domain reports its base type); the declared type is
 //   resolved by the database itself (to_regtype), so synonyms such as INT/integer/int4
 //   compare equal. Type modifiers (lengths, vector dimensions) are not compared.
 // - SQLite: the catalog keeps only the declared type text (PRAGMA table_info), so the
