@@ -21,10 +21,18 @@
  *  5. kill-resume（偶数种子）：首次 migrate 注入一次故障（第 N 次 DB 调用抛错）→
  *     重跑 migrate 必须成功收敛，且 1-4 全部成立（恢复幂等契约）。
  *
+ * 独立 rng 子流的附加轴（不消耗主决策流）：
+ * - 约束轴（mesh#1674，代码中的预言机 5/6）：约束对象安装等价 + 约束行为。
+ * - ScopedSequence 轴（issue #66，代码中的预言机 7）：本轴独占的宿主 {本次迁移新建 entity /
+ *   新建 n:n relation / v1 已存在（可带 `seq` 事实属性与存量行）} × initializeFrom 有无。
+ *   7a diff 对该 dataContext 的要求集合 = 由声明推出的集合（必要且充分）；7b 已存在、有行、
+ *   无 initializeFrom 必须拒绝且无损；7c 存量行保真；7d 迁移后每次写入的分配值 = 独立模型
+ *   （每个 scope 从 initialValue 或 initializeFrom 的存量最大值起，按 step 递增）。
+ *
  * 再现：FUZZ_MIG_SEED_START / FUZZ_MIG_SEED_COUNT / FUZZ_MIG_OPS；FUZZ_VERBOSE=1。
  */
 import { describe, expect, test } from "vitest";
-import { Controller, Count, Dictionary, Entity, KlassByName, MonoSystem, NonNullConstraint, Property, Relation, UniqueConstraint } from 'interaqt';
+import { Controller, Count, Dictionary, Entity, KlassByName, MatchExp, MonoSystem, NonNullConstraint, Property, Relation, ScopedSequence, UniqueConstraint } from 'interaqt';
 import type { Database } from '@runtime';
 import { getSchemaDialect, readInstalledManagedConstraints } from '@storage';
 import { PGLiteDB } from '@drivers';
@@ -225,6 +233,122 @@ function decorateConstraintCase(seed: number, tag: string, v1: VersionedDecls, v
     return constraintCase
 }
 
+// ---------- ScopedSequence 轴（issue #66）----------
+// 独立 rng 子流：不消耗主决策流，既有种子的 schema / 数据操作 / 变异决策保持不变。
+// 宿主是本轴独占的记录 `Mg<tag>SqH`：数据操作决策器不认识它，存量行只由本轴写入，
+// 所以「宿主是否为空、存量值是否齐全」由本轴决定，期望结果可以从声明独立推出。
+// 格：宿主生命周期 {本次迁移新建 entity / 新建 n:n relation / v1 已存在} × v1 是否已有 `seq`
+// 事实属性 × 存量行数 {0 / >0} × 是否声明 initializeFrom。已存在、有行、无 initializeFrom
+// 的格必须被拒绝且无损（迁移不能凭空给存量行编号）。
+type ScopedSequenceCell = {
+    lifecycle: 'new' | 'existing'
+    hostKind: 'entity' | 'relation'
+    factSeq: boolean // v1 宿主已有 `seq` 事实属性（迁移是 fact -> computation 接管）
+    rows: number // v1 存量行数（只对 existing 有意义）
+    init: boolean // v2 声明 initializeFrom（valuePath = seq）
+}
+type ScopedSequenceCase = ScopedSequenceCell & {
+    hostName: string
+    initialValue: number
+    step: number
+    v1Rows: Array<{ sk: string, seq?: number }>
+    writes: string[] // 迁移后依次写入的 scope 值
+    expectBlocked: boolean
+}
+
+const SCOPED_SEQUENCE_CELLS: Array<ScopedSequenceCell & { weight: number }> = [
+    { lifecycle: 'new', hostKind: 'entity', factSeq: false, rows: 0, init: false, weight: 3 },
+    { lifecycle: 'new', hostKind: 'entity', factSeq: false, rows: 0, init: true, weight: 1 },
+    { lifecycle: 'new', hostKind: 'relation', factSeq: false, rows: 0, init: false, weight: 1 },
+    { lifecycle: 'existing', hostKind: 'entity', factSeq: false, rows: 0, init: false, weight: 1 },
+    { lifecycle: 'existing', hostKind: 'entity', factSeq: true, rows: 0, init: false, weight: 1 },
+    { lifecycle: 'existing', hostKind: 'entity', factSeq: true, rows: 0, init: true, weight: 1 },
+    { lifecycle: 'existing', hostKind: 'entity', factSeq: true, rows: -1, init: true, weight: 2 },
+    { lifecycle: 'existing', hostKind: 'entity', factSeq: false, rows: -1, init: false, weight: 1 }, // 拒绝格
+]
+const SCOPED_SEQUENCE_MENU = SCOPED_SEQUENCE_CELLS.flatMap(cell => Array.from({ length: cell.weight }, () => cell))
+
+function decorateScopedSequenceCase(seed: number, tag: string, v1: VersionedDecls, v2: VersionedDecls): ScopedSequenceCase {
+    const sequenceRng = mulberry32((seed * 0x9e3779b1) ^ 0x27d4eb2f)
+    const { weight: _weight, ...picked } = pick(sequenceRng, SCOPED_SEQUENCE_MENU)
+    const rows = picked.rows === -1 ? 1 + int(sequenceRng, 4) : picked.rows
+    // 拒绝格的 v1 是否带 seq 事实属性也随机（两种都必须拒绝）
+    const factSeq = picked.rows === -1 && !picked.init ? chance(sequenceRng, 0.5) : picked.factSeq
+    const initialValue = pick(sequenceRng, [0, 100])
+    const step = pick(sequenceRng, [1, 2])
+    const v1Rows = Array.from({ length: rows }, () => ({
+        sk: pick(sequenceRng, ['s0', 's1']),
+        // initializeFrom 要求每个存量行都有值；拒绝格的事实值也写满（拒绝原因只能是「没有 initializeFrom」）
+        ...(factSeq ? { seq: initialValue + 1 + int(sequenceRng, 30) } : {}),
+    }))
+    const writes = Array.from({ length: 3 + int(sequenceRng, 3) }, () => pick(sequenceRng, ['s0', 's1', 's2']))
+    const hostName = `Mg${tag}SqH`
+    const sequenceCase: ScopedSequenceCase = {
+        ...picked, factSeq, rows, hostName, initialValue, step, v1Rows, writes,
+        expectBlocked: picked.lifecycle === 'existing' && rows > 0 && !picked.init,
+    }
+
+    const hostProperties = (version: 1 | 2) => {
+        const properties = [new Property({ name: 'sk', type: 'string' }, { uuid: `${tag}-sq-sk` })]
+        if (version === 1 && factSeq) properties.push(new Property({ name: 'seq', type: 'number' }, { uuid: `${tag}-sq-seq` }))
+        if (version === 2) {
+            const sequence = new ScopedSequence({
+                name: `${hostName}Seq`,
+                scope: [{ name: 'sk', type: 'string', path: 'sk' }],
+                initialValue,
+                step,
+                ...(picked.init ? {
+                    initializeFrom: {
+                        // initializeFrom.record 必须是宿主自身；宿主实例此时尚未构造，用同名引用
+                        record: new Entity({ name: hostName, properties: [] }, { uuid: `${tag}-sq-ref` }),
+                        valuePath: 'seq',
+                        scope: [{ name: 'sk', path: 'sk' }],
+                        aggregate: 'max' as const,
+                    },
+                } : {}),
+            }, { uuid: `${tag}-sq-sequence` })
+            properties.push(new Property({ name: 'seq', type: 'number', computation: sequence }, { uuid: `${tag}-sq-seq` }))
+        }
+        return properties
+    }
+    if (picked.lifecycle === 'existing') {
+        v1.entities.push(new Entity({ name: hostName, properties: hostProperties(1) }, { uuid: `${tag}-sq-host` }))
+    }
+    if (picked.hostKind === 'entity') {
+        v2.entities.push(new Entity({ name: hostName, properties: hostProperties(2) }, { uuid: `${tag}-sq-host` }))
+    } else {
+        const [sourceName, targetName] = ['A', 'B'].map(n => `Mg${tag}${n}`)
+        const byName = (name: string) => (v2.entities as InstanceType<typeof Entity>[]).find(entity => entity.name === name)!
+        v2.relations.push(new Relation({
+            name: hostName,
+            source: byName(sourceName), sourceProperty: 'sqout',
+            target: byName(targetName), targetProperty: 'sqin',
+            type: 'n:n',
+            properties: hostProperties(2),
+        } as any, { uuid: `${tag}-sq-host` }))
+    }
+    return sequenceCase
+}
+
+/** 由声明独立推出的 diff 要求集合（只看本轴的 dataContext），必须与 diff 逐项相等：多要求与少要求都是缺陷。 */
+function expectedScopedSequenceRequirements(sequenceCase: ScopedSequenceCase): string[] {
+    const hostEmpty = sequenceCase.lifecycle === 'new' || sequenceCase.rows === 0
+    const expected = ['computation:unrebuildable']
+    if (sequenceCase.init) expected.push('scoped-sequence-seed')
+    else if (hostEmpty) expected.push('scoped-sequence-no-seed:host=0')
+    if (sequenceCase.lifecycle === 'existing' && sequenceCase.factSeq) {
+        expected.push(`computation-takeover:host=${sequenceCase.rows}:existing=${sequenceCase.v1Rows.filter(row => row.seq !== undefined).length}`)
+    }
+    return expected.sort()
+}
+
+function describeScopedSequenceRequirement(requirement: Record<string, unknown>): string {
+    if (requirement.kind === 'computation') return `computation:${requirement.recommendedDecision}`
+    if (requirement.kind === 'scoped-sequence-no-seed') return `scoped-sequence-no-seed:host=${requirement.expectedHostCount}`
+    if (requirement.kind === 'computation-takeover') return `computation-takeover:host=${requirement.expectedHostCount}:existing=${requirement.expectedExistingCount}`
+    return String(requirement.kind)
+}
+
 async function managedConstraintSignature(db: Database, tableNames: string[]) {
     const installed = await readInstalledManagedConstraints(db, getSchemaDialect(db), tableNames)
     return installed
@@ -238,6 +362,8 @@ async function runMigrationFuzzCase(seed: number, opsCount: number) {
     const tag = `S${seed}`
     const { v1, v2, v1View, mutations } = genMigrationPair(rng, tag)
     const constraintCase = decorateConstraintCase(seed, tag, v1, v2)
+    const sequenceCase = decorateScopedSequenceCase(seed, tag, v1, v2)
+    if (process.env.FUZZ_MIG_DEBUG) console.log(`[mig-fuzz seed=${seed}] scoped sequence cell: ${JSON.stringify(sequenceCase)}`)
     const injectFault = seed % 2 === 0 // 偶数种子注入 kill-resume
 
     const rawDb = new PGLiteDB()
@@ -247,6 +373,7 @@ async function runMigrationFuzzCase(seed: number, opsCount: number) {
         throw new Error(`[mig-fuzz seed=${seed}${injectFault ? ' kill-resume' : ''}] ${message}\n` +
             `mutations: ${JSON.stringify(mutations)}\n` +
             `constraints: ${JSON.stringify(constraintCase)}\n` +
+            `scopedSequence: ${JSON.stringify(sequenceCase)}\n` +
             `relations: ${JSON.stringify(v1View.relationChoices.map(c => ({ name: c.relation.name, relType: c.relType, source: c.source, target: c.target })))}`)
     }
 
@@ -282,6 +409,17 @@ async function runMigrationFuzzCase(seed: number, opsCount: number) {
     }
     if (executed === 0) failWith('v1 phase executed no data ops')
 
+    // ScopedSequence 轴：v1 已存在的宿主写入本轴决定的存量行
+    const hostName = sequenceCase.hostName
+    const hostAttributes = ['id', 'sk', ...(sequenceCase.lifecycle === 'existing' && sequenceCase.factSeq ? ['seq'] : [])]
+    for (const row of sequenceCase.v1Rows) await storageV1.create(hostName, row)
+    const hostRowsBefore = sequenceCase.lifecycle === 'existing'
+        ? (await storageV1.find(hostName, undefined, undefined, hostAttributes) as Row[])
+        : []
+    const hostRowSignature = (rows: Row[]) => JSON.stringify(rows
+        .map(row => ({ id: String(row.id), sk: row.sk ?? null, seq: sequenceCase.factSeq ? (row.seq ?? null) : undefined }))
+        .sort((a, b) => a.id.localeCompare(b.id)))
+
     // ---- 迁移前快照（v1 声明面） ----
     const eventSchema: EventCompletenessSchema = {
         entities: v1View.entityNames,
@@ -300,9 +438,51 @@ async function runMigrationFuzzCase(seed: number, opsCount: number) {
             dict: v2.dictionaries as any,
         })
     }
+    // 预言机 7a：diff 对本轴 dataContext 的要求集合 = 由声明推出的集合（必要且充分）
+    const sequenceDataContext = `property:${hostName}.seq`
+    const assertScopedSequenceRequirements = (diff: { requiredDecisions: unknown[] }) => {
+        const actual = (diff.requiredDecisions as Array<Record<string, unknown>>)
+            .filter(requirement => requirement.dataContext === sequenceDataContext)
+            .map(describeScopedSequenceRequirement)
+            .sort()
+        const expected = expectedScopedSequenceRequirements(sequenceCase)
+        if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+            failWith(`scoped sequence review: diff requires ${JSON.stringify(actual)} for ${sequenceDataContext}, declarations imply ${JSON.stringify(expected)}`)
+        }
+    }
+
+    // 预言机 7b：已存在且有存量行、没有 initializeFrom 的宿主——迁移必须拒绝，且拒绝无损
+    if (sequenceCase.expectBlocked) {
+        const blockedController = makeV2Controller()
+        const approvedDiff = await approveGeneratedMigrationDiff(blockedController)
+        assertScopedSequenceRequirements(approvedDiff)
+        let rejection: unknown
+        try {
+            await blockedController.migrate({ approvedDiff })
+        } catch (error) {
+            rejection = error
+        }
+        if (!rejection) failWith(`scoped sequence: migrate accepted a ScopedSequence over ${sequenceCase.rows} stored ${hostName} rows without initializeFrom`)
+        const message = rejection instanceof Error ? rejection.message : String(rejection)
+        if (!message.includes(sequenceDataContext)) failWith(`scoped sequence: migrate rejected for an unrelated reason: ${message}`)
+        const afterRejection = await snapshotLogicalState(storageV1, eventSchema)
+        const snapshotSignature = (snapshot: LogicalSnapshot) => JSON.stringify([...snapshot]
+            .map(([name, rows]) => [name, [...rows].sort(([a], [b]) => String(a).localeCompare(String(b)))]))
+        if (snapshotSignature(afterRejection) !== snapshotSignature(beforeSnapshot)) {
+            failWith('scoped sequence: rejected migration changed v1 data')
+        }
+        const hostRowsAfterRejection = await storageV1.find(hostName, undefined, undefined, hostAttributes) as Row[]
+        if (hostRowSignature(hostRowsAfterRejection) !== hostRowSignature(hostRowsBefore)) {
+            failWith(`scoped sequence: rejected migration changed ${hostName} rows`)
+        }
+        await systemV1.destroy()
+        return { seed, executed }
+    }
+
     let controllerV2 = makeV2Controller()
     if (injectFault) {
         const approvedDiff = await approveGeneratedMigrationDiff(controllerV2)
+        assertScopedSequenceRequirements(approvedDiff)
         ;(db as { arm: () => void }).arm()
         let firstRunFailed = false
         try {
@@ -326,6 +506,7 @@ async function runMigrationFuzzCase(seed: number, opsCount: number) {
     } else {
         try {
             const approvedDiff = await approveGeneratedMigrationDiff(controllerV2)
+            assertScopedSequenceRequirements(approvedDiff)
             await controllerV2.migrate({ approvedDiff })
         } catch (error) {
             failWith(`migrate threw: ${error instanceof Error ? error.message : String(error)}`)
@@ -404,6 +585,37 @@ async function runMigrationFuzzCase(seed: number, opsCount: number) {
         }
     }
 
+    // ---- 预言机 7c/7d：ScopedSequence 存量保真 + 迁移后分配值 = 独立模型 ----
+    if (sequenceCase.lifecycle === 'existing') {
+        const hostRowsAfter = await storageV2.find(hostName, undefined, undefined, hostAttributes) as Row[]
+        if (hostRowSignature(hostRowsAfter) !== hostRowSignature(hostRowsBefore)) {
+            failWith(`scoped sequence fidelity: ${hostName} rows changed across migration\nbefore: ${hostRowSignature(hostRowsBefore)}\nafter: ${hostRowSignature(hostRowsAfter)}`)
+        }
+    }
+    // 模型：每个 scope 的上一个值从 initialValue 开始；initializeFrom 时取该 scope 存量值的最大值。
+    const lastValueByScope = new Map<string, number>()
+    if (sequenceCase.init) {
+        for (const row of sequenceCase.v1Rows) {
+            if (row.seq === undefined) continue
+            lastValueByScope.set(row.sk, Math.max(lastValueByScope.get(row.sk) ?? Number.NEGATIVE_INFINITY, row.seq))
+        }
+    }
+    let endpoints: Row = {}
+    if (sequenceCase.hostKind === 'relation') {
+        const source = await storageV2.create(`Mg${tag}A`, { label: 'sq-endpoint' }) as Row
+        const target = await storageV2.create(`Mg${tag}B`, { label: 'sq-endpoint' }) as Row
+        endpoints = { source: { id: source.id }, target: { id: target.id } }
+    }
+    for (const [index, sk] of sequenceCase.writes.entries()) {
+        const expected = (lastValueByScope.get(sk) ?? sequenceCase.initialValue) + sequenceCase.step
+        lastValueByScope.set(sk, expected)
+        const created = await storageV2.create(hostName, { sk, ...endpoints }) as Row
+        const stored = await storageV2.findOne(hostName, MatchExp.atom({ key: 'id', value: ['=', created.id] }), undefined, ['id', 'sk', 'seq']) as Row | undefined
+        if (stored?.seq !== expected) {
+            failWith(`scoped sequence allocation: write #${index} in scope ${sk} got seq ${JSON.stringify(stored?.seq)}, model expects ${expected}`)
+        }
+    }
+
     // ---- 预言机 5：约束对象的安装等价（mesh#1674）----
     // 迁移后数据库目录中的框架约束对象（名、表、列、唯一性、谓词有无、定义指纹）必须与
     // 对 v2 全新 setup(true) 的结果逐一相同。期望来自独立的安装路径，而不是迁移自己的计划。
@@ -450,6 +662,74 @@ describe('migration generative fuzz (random schema pair + data -> migrate vs ful
         const result = await runMigrationFuzzCase(seed, OPS)
         expect(result.executed).toBeGreaterThan(0)
     }, 300000)
+})
+
+// ---------- 已知缺陷的可执行登记（基础池 1–499 的 kill-resume 种子 178 / 230 / 368）----------
+// beginMigration 先取得迁移锁，再写 `__interaqt_migration_log` 的 pending 行。后一步失败时
+// beginMigration 抛错、migrationRun 仍为 undefined，Controller.migrate 的 catch 只在
+// migrationRun 存在时调用 finishMigration（唯一的释放路径），锁因此留在一个没有日志行的
+// migrationId 上，之后每次 migrate 都报 "Migration is already running"。
+// 种子 178 / 230 在 main 的原始 fuzz 文件上同样失败；368 是 ScopedSequence 轴使 DB 调用数
+// 后移后新落到这次写入上的种子。修复 PR 把下方 test.fails 改为 test。
+async function migrateAfterFaultOnMigrationLogInsert() {
+    const inner = new PGLiteDB()
+    let armed = false
+    const db = new Proxy(inner as object, {
+        get(target, prop, receiver) {
+            const value = Reflect.get(target, prop, receiver)
+            if (prop === 'update' && typeof value === 'function') {
+                return (sql: string, ...rest: unknown[]) => {
+                    if (armed && sql.includes('INSERT INTO "__interaqt_migration_log"')) {
+                        armed = false
+                        throw new Error('[fault-injection] simulated failure writing the migration log')
+                    }
+                    return (value as (...a: unknown[]) => unknown).apply(target, [sql, ...rest])
+                }
+            }
+            return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value
+        },
+    }) as unknown as PGLiteDB
+    const mk = (version: 1 | 2) => new Entity({
+        name: 'MigLockLeakItem',
+        properties: [
+            new Property({ name: 'label', type: 'string' }, { uuid: 'mig-lock-leak-label' }),
+            ...(version === 2 ? [new Property({ name: 'extra', type: 'number', defaultValue: () => 5 }, { uuid: 'mig-lock-leak-extra' })] : []),
+        ],
+    }, { uuid: 'mig-lock-leak-item' })
+    const systemV1 = new MonoSystem(db)
+    systemV1.conceptClass = KlassByName
+    await new Controller({ system: systemV1, entities: [mk(1)], relations: [] }).setup(true)
+    await systemV1.storage.create('MigLockLeakItem', { label: 'a' })
+
+    const makeV2 = () => {
+        const system = new MonoSystem(db)
+        system.conceptClass = KlassByName
+        return new Controller({ system, entities: [mk(2)], relations: [] })
+    }
+    const first = makeV2()
+    const firstDiff = await approveGeneratedMigrationDiff(first)
+    armed = true
+    const firstError = await first.migrate({ approvedDiff: firstDiff }).then(() => undefined, (error: unknown) => error)
+    const lockRows = await inner.query<{ migrationId: string }>(`SELECT "migrationId" FROM "__interaqt_migration_lock"`, [], 'read lock')
+    return { inner, firstError, lockRows, makeV2 }
+}
+
+describe('known-broken pins from migration-fuzz findings', () => {
+    test('a fault on the migration log insert makes the first migrate reject with that fault', async () => {
+        const { inner, firstError } = await migrateAfterFaultOnMigrationLogInsert()
+        expect(String(firstError)).toContain('[fault-injection] simulated failure writing the migration log')
+        await inner.close()
+    }, 60000)
+
+    test.fails('beginMigration releases the lock when the migration log insert fails, so the next migrate converges', async () => {
+        const { inner, lockRows, makeV2 } = await migrateAfterFaultOnMigrationLogInsert()
+        expect(lockRows).toEqual([])
+        const second = makeV2()
+        await second.migrate({ approvedDiff: await approveGeneratedMigrationDiff(second) })
+        const rows = await second.system.storage.find('MigLockLeakItem', undefined, undefined, ['label', 'extra']) as Row[]
+        expect(rows.map(row => [row.label, row.extra])).toEqual([['a', 5]])
+        await inner.close()
+    }, 60000)
 })
 
 describe('deterministic regressions from migration-fuzz findings (r29)', () => {

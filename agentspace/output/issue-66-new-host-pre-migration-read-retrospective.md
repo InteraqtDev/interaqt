@@ -56,6 +56,15 @@ issue #55 的复盘已经把「可删除记录类型在源 schema 中的存在�
 | 真实 PostgreSQL 格：diff、migrate、应用（`setup(false)` 后 dispatch）分属三个 `MonoSystem` | `tests/runtime/postgresqlScopedSequence.spec.ts` | 修复前红（`relation "PgScopedNewHostMessage" does not exist`），修复后绿 |
 | 维度登记 | `tests/runtime/WritingComputationTests.md`「迁移前存量行读取 × 记录在源 schema 中的存在性」行 | — |
 
-## 四、仍然存在的缺口
+## 四、生成域补齐（后续任务）
 
-迁移生成 fuzz 的生成域仍不含 ScopedSequence。把它加入 `addEntity` / `addProperty` 变异会改变随机数调用顺序，现有种子池（基础池 1–499）需要整体重新验证，因此不在本次修复中进行，作为单独的后续任务处理。在此之前，新宿主这一格只由上述确定性用例覆盖。
+迁移生成 fuzz 新增 ScopedSequence 轴（`tests/runtime/migrationGenerativeFuzz.spec.ts`）。它与约束轴一样使用独立 rng 子流，不消耗主决策流，既有种子的 schema、数据操作和变异决策保持不变。宿主由本轴独占（数据操作决策器不认识它），所以「宿主是否为空、存量值是否齐全」由本轴决定，期望结果可以从声明独立推出：
+
+- 格：宿主 {本次迁移新建 entity / 新建 n:n relation / v1 已存在（可带 `seq` 事实属性与存量行）} × initializeFrom 有无，偶数种子叠加 kill-resume；
+- 预言机 7a：diff 对该 dataContext 的要求集合等于由声明推出的集合（必要且充分，审批助手「批准一切」不能掩蔽多要求）；7b：已存在、有行、无 initializeFrom 必须拒绝，且拒绝前后数据不变；7c：存量行保真；7d：迁移后每次写入的分配值等于独立模型（每个 scope 从 initialValue 或 initializeFrom 的存量最大值起，按 step 递增）。
+
+敏感性证据：把 `readManifestRecords` 退回 v4.14.0 的形态（去掉 `sourceSchemaContainsRecord` 判定）后，默认种子池 1–6 中的种子 3、5、6 失败（`relation "MgS<n>SqH" does not exist`）；让 `seedScopedSequenceInitializers` 跳过播种后，种子 1、2 在预言机 7d 失败（含一个 kill-resume 种子）。在新轴下，夜间配置（种子 1–60、`FUZZ_MIG_OPS=14`）全部通过；基础池 1–499（默认 `FUZZ_MIG_OPS=12`）中 496 个种子通过，3 个 kill-resume 种子（178、230、368）失败。
+
+这 3 个失败是迁移锁泄漏这一已有缺陷，与新轴无关：`beginMigration` 先取得迁移锁，再写 `__interaqt_migration_log` 的 pending 行；注入的故障恰好落在这次写入上时，`beginMigration` 抛错，`migrationRun` 仍为 undefined，`Controller.migrate` 的 catch 不调用 `finishMigration`（唯一的释放路径），锁留在一个没有日志行的 migrationId 上，恢复时的 `migrate` 报 "Migration is already running"。三个种子的故障点都已确认在 `MonoSystem.ts` 的这次写入上。种子 178、230 在 main 的原始 fuzz 文件上同样失败；368 是新轴使 DB 调用数后移后新落到这次写入上的种子。该缺陷以可执行登记钉住：`migrationGenerativeFuzz.spec.ts` 的 "known-broken pins from migration-fuzz findings" 组（一条前置条件 `test`，一条编码机理的 `test.fails`）；临时加入「写日志失败时释放锁」后，`test.fails` 一条转为通过，三个种子也通过。修复作为单独的 `fix(migration)` 变更处理。
+
+仍未进生成域的格：SQLite 与真实 PostgreSQL 驱动（迁移 fuzz 只跑 PGLite）、relation 宿主 × initializeFrom、ScopedSequence 的 `match` 过滤。
