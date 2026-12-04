@@ -161,4 +161,71 @@ describeIfPostgres("PostgreSQL ScopedSequence", () => {
       await second.system.destroy();
     }
   }, 30000);
+
+  // Host lifecycle cell on the real driver (issue #66): the host entity is new in this migration,
+  // and the diff, the migration and the application each run in their own process (MonoSystem).
+  test("migrates a ScopedSequence whose host entity the previous model does not declare", async () => {
+    const database = databaseNameFor("NewHost");
+    const userProperties = () => [new Property({ name: "name", type: "string" }, { uuid: "pg-scoped-new-host-user-name" })];
+    const UserV1 = new Entity({ name: "PgScopedNewHostUser", properties: userProperties() }, { uuid: "pg-scoped-new-host-user" });
+    const systemV1 = new MonoSystem(new PostgreSQLDB(database, dbOptions));
+    systemV1.conceptClass = KlassByName;
+    await new Controller({ system: systemV1, entities: [UserV1], relations: [] }).setup(true);
+    await systemV1.storage.create(UserV1.name, { name: "alice" });
+    await systemV1.destroy();
+
+    const UserV2 = new Entity({ name: "PgScopedNewHostUser", properties: userProperties() }, { uuid: "pg-scoped-new-host-user" });
+    const sequence = new ScopedSequence({
+      name: "PgScopedNewHostMessageSeq",
+      scope: [{ name: "conversationKey", type: "string", path: "conversationKey" }],
+    }, { uuid: "pg-scoped-new-host-sequence" });
+    const MessageV2 = new Entity({
+      name: "PgScopedNewHostMessage",
+      properties: [
+        new Property({ name: "body", type: "string" }, { uuid: "pg-scoped-new-host-message-body" }),
+        new Property({ name: "conversationKey", type: "string" }, { uuid: "pg-scoped-new-host-message-key" }),
+        new Property({ name: "seq", type: "number", computation: sequence }, { uuid: "pg-scoped-new-host-message-seq" }),
+      ],
+    }, { uuid: "pg-scoped-new-host-message" });
+    const CreateMessage = createEventSource("PgScopedNewHostCreateMessage", MessageV2);
+    const createV2Controller = () => {
+      const system = new MonoSystem(new PostgreSQLDB(database, dbOptions));
+      system.conceptClass = KlassByName;
+      return { system, controller: new Controller({ system, entities: [UserV2, MessageV2], relations: [], eventSources: [CreateMessage] }) };
+    };
+
+    const migration = createV2Controller();
+    try {
+      const diff = await migration.controller.generateMigrationDiff();
+      expect(diff.requiredDecisions).toEqual(expect.arrayContaining([
+        expect.objectContaining({ kind: "computation", dataContext: "property:PgScopedNewHostMessage.seq", recommendedDecision: "unrebuildable" }),
+        expect.objectContaining({ kind: "scoped-sequence-no-seed", hostRecord: "PgScopedNewHostMessage", targetProperty: "seq", expectedHostCount: 0 }),
+      ]));
+      const approvedDiff = {
+        ...diff,
+        status: "approved" as const,
+        decisions: diff.requiredDecisions.map(requirement => requirement.kind === "computation"
+          ? { kind: "computation" as const, id: requirement.id, dataContext: requirement.dataContext, decision: "unrebuildable" as const, reason: "new host starts at the initial value" }
+          : { ...requirement, reason: "new host is empty" }),
+      };
+      await migration.controller.migrate({ approvedDiff: approvedDiff as any });
+    } finally {
+      await migration.system.destroy();
+    }
+
+    const app = createV2Controller();
+    try {
+      await app.controller.setup(false);
+      for (const [body, conversationKey] of [["m1", "k1"], ["m2", "k1"], ["m3", "k2"]]) {
+        const response = await app.controller.dispatch(CreateMessage, { payload: { body, conversationKey } });
+        expect(response.error).toBeUndefined();
+      }
+      const records = await app.system.storage.find(MessageV2.name, undefined, undefined, ["body", "conversationKey", "seq"]);
+      expect(records.map(record => `${record.conversationKey}#${record.seq}:${record.body}`).sort()).toEqual(["k1#1:m1", "k1#2:m2", "k2#1:m3"]);
+      const users = await app.system.storage.find(UserV2.name, undefined, undefined, ["name"]);
+      expect(users.map(user => user.name)).toEqual(["alice"]);
+    } finally {
+      await app.system.destroy();
+    }
+  }, 30000);
 });
