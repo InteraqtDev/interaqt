@@ -1,5 +1,11 @@
 # Changelog
 
+## [4.14.1](https://github.com/InteraqtDev/interaqt/compare/v4.14.0...v4.14.1) (2026-12-04)
+
+### Bug Fixes
+
+* **migration:** do not query records absent from the pre-migration schema ([b0ead62](https://github.com/InteraqtDev/interaqt/commit/b0ead62253e1568acdb82143d642af32f6eb5db3)), closes [#55](https://github.com/InteraqtDev/interaqt/issues/55) [#66](https://github.com/InteraqtDev/interaqt/issues/66)
+
 ## [4.14.0](https://github.com/InteraqtDev/interaqt/compare/v4.13.0...v4.14.0) (2026-11-19)
 
 ### Features
