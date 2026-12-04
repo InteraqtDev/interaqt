@@ -2525,12 +2525,20 @@ CREATE TABLE IF NOT EXISTS "__interaqt_migration_operation_log" (
         const summary = approvedDiffSummary === undefined ? null : JSON.stringify(approvedDiffSummary)
         await this.acquireMigrationLock(migrationId)
         const logPlaceholders = migrationSQLPlaceholders(dialect, 8)
-        await this.db.update(
-            `INSERT INTO "__interaqt_migration_log" ("id", "modelHash", "approvedDiffHash", "approvedDiffSummary", "decisionCount", "reviewedAt", "phase", "status", "createdAt", "updatedAt") VALUES (${logPlaceholders[0]}, ${logPlaceholders[1]}, ${logPlaceholders[2]}, ${logPlaceholders[3]}, ${logPlaceholders[4]}, ${logPlaceholders[5]}, 'pending', 'pending', ${logPlaceholders[6]}, ${logPlaceholders[7]})`,
-            [migrationId, modelHash, approvedDiffHash || '', summary, decisionCount, now, now, now],
-            undefined,
-            'write migration log pending'
-        )
+        try {
+            await this.db.update(
+                `INSERT INTO "__interaqt_migration_log" ("id", "modelHash", "approvedDiffHash", "approvedDiffSummary", "decisionCount", "reviewedAt", "phase", "status", "createdAt", "updatedAt") VALUES (${logPlaceholders[0]}, ${logPlaceholders[1]}, ${logPlaceholders[2]}, ${logPlaceholders[3]}, ${logPlaceholders[4]}, ${logPlaceholders[5]}, 'pending', 'pending', ${logPlaceholders[6]}, ${logPlaceholders[7]})`,
+                [migrationId, modelHash, approvedDiffHash || '', summary, decisionCount, now, now, now],
+                undefined,
+                'write migration log pending'
+            )
+        } catch (error) {
+            // CAUTION 锁已取得但运行记录没写成：调用方拿不到 migrationId，不会再为这次运行调用
+            //  finishMigration。不在这里释放，锁就永久留给一个不存在的运行，之后每次 migrate 都报
+            //  "already running"（migration fuzz 的 kill-resume 种子在此窗口失败）。
+            await this.releaseMigrationLockHeldBy(migrationId, error)
+            throw error
+        }
         return { id: migrationId, phase: 'pending' }
     }
 
@@ -2546,25 +2554,71 @@ CREATE TABLE IF NOT EXISTS "__interaqt_migration_operation_log" (
         )
     }
 
+    /**
+     * Records the outcome of a run that is no longer inside the migration transaction and
+     * releases its lock. The lock is released even when recording the status fails: the run
+     * has ended in this process, and a lock left behind blocks every later migration.
+     */
     async finishMigration(migrationId: string, status: 'succeeded' | 'failed', error?: unknown): Promise<void> {
-        await this.ensureMigrationManifestTable()
+        let statusError: unknown
+        try {
+            await this.ensureMigrationManifestTable()
+            await this.writeMigrationStatus(migrationId, status, error)
+        } catch (caught) {
+            statusError = caught
+        }
+        await this.releaseMigrationLockHeldBy(migrationId, statusError)
+        if (statusError !== undefined) throw statusError
+    }
+
+    /**
+     * Records success and releases the lock inside the migration transaction, so both commit
+     * atomically with the manifest. Any failure rolls the whole transaction back, including
+     * these two writes; the caller then records the failure with finishMigration.
+     */
+    async completeMigration(migrationId: string): Promise<void> {
+        await this.writeMigrationStatus(migrationId, 'succeeded')
+        await this.deleteMigrationLock(migrationId)
+    }
+
+    private async writeMigrationStatus(migrationId: string, status: 'succeeded' | 'failed', error?: unknown) {
         const now = new Date().toISOString()
         const errorMessage = error === undefined ? null : String(error instanceof Error ? error.message : error)
-        const dialect = getSchemaDialect(this.db).name
-        const [p1, p2, p3, p4] = migrationSQLPlaceholders(dialect, 4)
+        const [p1, p2, p3, p4] = migrationSQLPlaceholders(getSchemaDialect(this.db).name, 4)
         await this.db.update(
             `UPDATE "__interaqt_migration_log" SET "status" = ${p1}, "error" = ${p2}, "updatedAt" = ${p3} WHERE "id" = ${p4}`,
             [status, errorMessage, now, migrationId],
             undefined,
             'finish migration log'
         )
-        const [deleteP1] = migrationSQLPlaceholders(dialect, 1)
+    }
+
+    private async deleteMigrationLock(migrationId: string) {
+        const [p1] = migrationSQLPlaceholders(getSchemaDialect(this.db).name, 1)
         await this.db.update(
-            `DELETE FROM "__interaqt_migration_lock" WHERE "key" = 'current' AND "migrationId" = ${deleteP1}`,
+            `DELETE FROM "__interaqt_migration_lock" WHERE "key" = 'current' AND "migrationId" = ${p1}`,
             [migrationId],
             undefined,
             'release migration lock'
         )
+    }
+
+    /**
+     * Releases the lock this process acquired for `migrationId`. When the release statement
+     * itself fails, the lock stays held; the error names the run and the documented recovery
+     * and keeps the failure that ended the run as its cause.
+     */
+    private async releaseMigrationLockHeldBy(migrationId: string, endingError?: unknown) {
+        try {
+            await this.deleteMigrationLock(migrationId)
+        } catch (releaseError) {
+            const ending = endingError === undefined ? '' : ` The run had ended with: ${endingError instanceof Error ? endingError.message : String(endingError)}.`
+            throw new Error(
+                `Could not release the migration lock held by ${migrationId}: ${releaseError instanceof Error ? releaseError.message : String(releaseError)}.${ending} ` +
+                `Confirm that no migration is running, then call controller.forceReleaseMigrationLock() and retry.`,
+                { cause: endingError ?? releaseError },
+            )
+        }
     }
 
     async releaseMigrationLock(): Promise<void> {

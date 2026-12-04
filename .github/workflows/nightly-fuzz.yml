@@ -108,3 +108,5 @@ jobs:
       - run: npm ci
       - run: FUZZ_MIG_SEED_START=1 FUZZ_MIG_SEED_COUNT=60 FUZZ_MIG_OPS=14 npx vitest run tests/runtime/migrationGenerativeFuzz.spec.ts
       - run: FUZZ_MIGD_SEED_START=1 FUZZ_MIGD_SEED_COUNT=60 FUZZ_MIGD_OPS=12 npx vitest run tests/runtime/migrationDestructiveFuzz.spec.ts
+      # 迁移簿记故障扫描：PR 默认池只覆盖簿记写入与每种语句形态的首次出现，nightly 对迁移的每一次数据库调用各注入一次故障。
+      - run: FUZZ_BOOKKEEPING_FULL=1 npx vitest run tests/runtime/migrationBookkeepingFaults.spec.ts
