@@ -1,5 +1,11 @@
 # Changelog
 
+## [4.14.2](https://github.com/InteraqtDev/interaqt/compare/v4.14.1...v4.14.2) (2026-12-04)
+
+### Bug Fixes
+
+* **migration:** release the migration lock on every in-process failure ([0c22906](https://github.com/InteraqtDev/interaqt/commit/0c22906173d3d43d3233451a964ef36a07a57842))
+
 ## [4.14.1](https://github.com/InteraqtDev/interaqt/compare/v4.14.0...v4.14.1) (2026-12-04)
 
 ### Bug Fixes
