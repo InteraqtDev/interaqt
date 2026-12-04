@@ -8,6 +8,7 @@ import {
   MatchExp,
   MonoSystem,
   Property,
+  Relation,
   ScopedSequence,
   type ScopedSequenceMatchAtom,
   UniqueConstraint,
@@ -944,6 +945,119 @@ describe("ScopedSequence", () => {
 
     await system.destroy();
   });
+
+  // Host lifecycle cell (issue #66): the ScopedSequence host is declared for the first time in
+  // this migration. The pre-migration schema has no table or columns for it, so neither the diff
+  // nor the apply-side empty-host check may query it, and allocation starts at the initial value
+  // in every scope.
+  function createNewHostModel(prefix: string, hostKind: "entity" | "relation", initializeFrom: boolean) {
+    const User = new Entity({
+      name: `${prefix}User`,
+      properties: [new Property({ name: "name", type: "string" }, { uuid: `${prefix}-user-name` })],
+    }, { uuid: `${prefix}-user` });
+    const sequence = new ScopedSequence({
+      name: `${prefix}Seq`,
+      scope: [{ name: "conversationKey", type: "string", path: "conversationKey" }],
+      ...(initializeFrom ? {
+        initializeFrom: {
+          // The host is new, so the initializer names it through a stand-in reference with the
+          // same record name (the existing initializeFrom tests use the v1 instance the same way).
+          record: new Entity({ name: `${prefix}Host`, properties: [] }, { uuid: `${prefix}-host-initializer-ref` }),
+          valuePath: "seq",
+          scope: [{ name: "conversationKey", path: "conversationKey" }],
+          aggregate: "max" as const,
+        },
+      } : {}),
+    }, { uuid: `${prefix}-seq` });
+    const hostProperties = [
+      new Property({ name: "body", type: "string" }, { uuid: `${prefix}-host-body` }),
+      new Property({ name: "conversationKey", type: "string" }, { uuid: `${prefix}-host-key` }),
+      new Property({ name: "seq", type: "number", computation: sequence }, { uuid: `${prefix}-host-seq` }),
+    ];
+    if (hostKind === "entity") {
+      const Host = new Entity({ name: `${prefix}Host`, properties: hostProperties }, { uuid: `${prefix}-host` });
+      const CreateHost = createEventSource(`${prefix}CreateHost`, Host, (args) => args.payload);
+      return { User, Host, CreateHost, entities: [User, Host], relations: [] as Relation[] };
+    }
+    const Host = new Relation({
+      name: `${prefix}Host`,
+      source: User,
+      sourceProperty: "sent",
+      target: User,
+      targetProperty: "received",
+      type: "n:n",
+      properties: hostProperties,
+    }, { uuid: `${prefix}-host` });
+    // An event source records into an entity, so relation rows are written by the resolve step.
+    const Command = new Entity({
+      name: `${prefix}Command`,
+      properties: [new Property({ name: "body", type: "string" }, { uuid: `${prefix}-command-body` })],
+    }, { uuid: `${prefix}-command` });
+    const CreateHost = createEventSource(`${prefix}CreateHost`, Command, (args) => ({ body: args.payload.body }), async function(args) {
+      return this.system.storage.create(`${prefix}Host`, args.payload);
+    });
+    return { User, Host, CreateHost, entities: [User, Command], relations: [Host] };
+  }
+
+  const newHostCells = [
+    { name: "entity on PGLite", key: "EntityPGLite", hostKind: "entity" as const, initializeFrom: false, createDb: () => new PGLiteDB() },
+    { name: "entity on SQLite", key: "EntitySQLite", hostKind: "entity" as const, initializeFrom: false, createDb: () => new SQLiteDB(":memory:") },
+    { name: "n:n relation on PGLite", key: "RelationPGLite", hostKind: "relation" as const, initializeFrom: false, createDb: () => new PGLiteDB() },
+    { name: "entity with initializeFrom on PGLite", key: "EntitySeedPGLite", hostKind: "entity" as const, initializeFrom: true, createDb: () => new PGLiteDB() },
+  ];
+
+  for (const cell of newHostCells) {
+    test(`migrates a ScopedSequence whose host the previous model does not declare (${cell.name})`, async () => {
+      const prefix = `ScopedNewHost${cell.key}`;
+      const system = new MonoSystem(cell.createDb());
+      system.conceptClass = KlassByName;
+      const UserV1 = new Entity({
+        name: `${prefix}User`,
+        properties: [new Property({ name: "name", type: "string" }, { uuid: `${prefix}-user-name` })],
+      }, { uuid: `${prefix}-user` });
+      const controllerV1 = new Controller({ system, entities: [UserV1], relations: [] });
+      await controllerV1.setup(true);
+      const alice = await system.storage.create(UserV1.name, { name: "alice" });
+      const bob = await system.storage.create(UserV1.name, { name: "bob" });
+
+      const v2 = createNewHostModel(prefix, cell.hostKind, cell.initializeFrom);
+      const hostName = `${prefix}Host`;
+      const { CreateHost } = v2;
+      const controllerV2 = new Controller({ system, entities: v2.entities, relations: v2.relations, eventSources: [CreateHost] });
+
+      const diff = await controllerV2.generateMigrationDiff();
+      expect(diff.requiredDecisions).toEqual(expect.arrayContaining([
+        expect.objectContaining({ kind: "computation", dataContext: `property:${hostName}.seq`, recommendedDecision: "unrebuildable" }),
+        cell.initializeFrom
+          ? expect.objectContaining({ kind: "scoped-sequence-seed", dataContext: `property:${hostName}.seq` })
+          : expect.objectContaining({ kind: "scoped-sequence-no-seed", hostRecord: hostName, targetProperty: "seq", expectedHostCount: 0 }),
+      ]));
+      const approvedDiff = approveScopedSequenceDiff(diff);
+      const dryRun = await controllerV2.migrate({ approvedDiff, dryRun: true });
+      expect(dryRun.blockingChanges).toEqual([]);
+      if (!cell.initializeFrom) {
+        expect(dryRun.scopedSequenceNoSeedOperations).toMatchObject([{
+          sequenceName: `${prefix}Seq`,
+          hostRecord: hostName,
+          targetProperty: "seq",
+          expectedHostCount: 0,
+        }]);
+      }
+      await controllerV2.migrate({ approvedDiff });
+
+      const endpoints = cell.hostKind === "relation" ? { source: { id: alice.id }, target: { id: bob.id } } : {};
+      for (const [body, conversationKey] of [["m1", "k1"], ["m2", "k1"], ["m3", "k2"]]) {
+        const result = await controllerV2.dispatch(CreateHost, { payload: { ...endpoints, body, conversationKey } });
+        expect(result.error).toBeUndefined();
+      }
+      const records = await system.storage.find(hostName, undefined, undefined, ["body", "conversationKey", "seq"]);
+      expect(records.map(record => `${record.conversationKey}#${record.seq}:${record.body}`).sort()).toEqual(["k1#1:m1", "k1#2:m2", "k2#1:m3"]);
+      const users = await system.storage.find(UserV1.name, undefined, undefined, ["name"]);
+      expect(users.map(user => user.name).sort()).toEqual(["alice", "bob"]);
+
+      await system.destroy();
+    });
+  }
 
   test("rejects initializeFrom when existing host rows do not all have valid sequence values", async () => {
     const ProjectV1 = new Entity({

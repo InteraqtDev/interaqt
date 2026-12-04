@@ -1731,14 +1731,31 @@ export function createMigrationReadHandle(controller: Controller, schemaPlan: Mi
     return new EntityQueryHandle(new EntityToTableMap(dbSetup.map, dbSetup.aliasManager), db);
 }
 
+/**
+ * Whether the pre-migration storage schema (the previous manifest) contains `recordName`.
+ * An unknown source schema counts as containing it, so callers fall back to the database.
+ * A record the source schema does not contain has no stored rows: the migration creates its
+ * table or columns, and the read handles compile queries from the next model, so a query for it
+ * before the schema is applied fails with "relation does not exist" / "no such table".
+ */
+function sourceSchemaContainsRecord(manifest: MigrationManifest | undefined, recordName: string) {
+    return !manifest || manifest.storage.records.some(item => item.recordName === recordName);
+}
+
+/**
+ * Reads the stored rows of `recordName` as they exist before the migration applies its schema.
+ * Readers: the ScopedSequence no-seed review (diff) and its apply-side check, and the
+ * computation takeover scope (diff and apply).
+ */
 async function readManifestRecords(controller: Controller, manifest: MigrationManifest | undefined, recordName: string, attributes: string[], readHandle?: MigrationReadHandle) {
+    if (!sourceSchemaContainsRecord(manifest, recordName)) return [];
     if (readHandle) {
         return readHandle.find(recordName, undefined, undefined, attributes);
     }
     if ((controller.system.storage as unknown as { queryHandle?: unknown }).queryHandle) {
         return controller.system.storage.find(recordName, undefined, undefined, attributes);
     }
-    if (manifest?.storage.records.some(item => item.recordName === recordName)) {
+    if (manifest) {
         throw new MigrationError(`Cannot read migration takeover scope for ${recordName} before storage query handle is initialized`);
     }
     return [];
@@ -3369,7 +3386,7 @@ export function getDestructiveScopeRecordName(computation: Computation, item: Pi
             ? context.host.name
             : undefined;
     if (!recordName) return undefined;
-    if (oldManifest && !oldManifest.storage.records.some(record => record.recordName === recordName)) return undefined;
+    if (!sourceSchemaContainsRecord(oldManifest, recordName)) return undefined;
     return recordName;
 }
 
