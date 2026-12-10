@@ -3,9 +3,9 @@
  *
  * `generateMigrationDiff({ includeDestructiveScope: true })` runs before any decision exists, so it
  * estimates the scope as if every changed computation rebuilt its output. A computation the
- * reviewer then decides `unchanged` is not rebuilt by migrate(), and nothing downstream of it is
- * either, yet the diff kept demanding a `destructive-scope` decision for the `_isDeleted_` of a
- * record two hops away. `generateMigrationDiff({ includeDestructiveScope: true, decisions })`
+ * reviewer then decides `unchanged` starts no rebuild in migrate(), so nothing downstream of it is
+ * rebuilt on its account, yet the diff kept demanding a `destructive-scope` decision for the
+ * `_isDeleted_` of a record two hops away. `generateMigrationDiff({ includeDestructiveScope: true, decisions })`
  * estimates the scope under the given decisions with the selection migrate() executes, and keeps
  * the conservative assumption for a changed computation without a decision.
  *
@@ -16,7 +16,8 @@
  *
  * Matrix (registered in tests/runtime/WritingComputationTests.md):
  *  - v2 callback: same output, different text (rewritten) / drops the source "b" (shrink);
- *  - decisions passed to the diff: none / empty list / every listed computation decided, with the
+ *  - decisions passed to the diff: none / empty list / only the computations downstream of the
+ *    Transform (the changed Transform undecided) / every listed computation decided, with the
  *    Transform `unchanged` / `changed` / `state-only`, and the downstream `_isDeleted_` at its
  *    recommendation or overridden to `changed`;
  *  - oracles: the diff scope equals the dry-run `deletionScope` for the same decisions (relative),
@@ -29,7 +30,8 @@ import type { MigrationDecision, MigrationDiffFile } from "interaqt";
 import { PGLiteDB } from "@drivers";
 
 type Row = Record<string, unknown>;
-type ComputationDecision = Extract<MigrationDecision, { kind: "computation" }>["decision"];
+type ComputationReview = Extract<MigrationDecision, { kind: "computation" }>;
+type ComputationDecision = ComputationReview["decision"];
 type Scope = { dataContext: string; ids?: string[] };
 
 const SOURCE = "DecScopeSource";
@@ -109,7 +111,7 @@ async function prepare(callback: Callback) {
     const controller = new Controller({ system: newSystem(db), ...buildModel(callback), relations: [], eventSources: [] });
     const generated = await controller.generateMigrationDiff({ includeFunctionText: true, includeDestructiveScope: true });
     /** A decision for every listed computation: the recommendation unless overridden by data context. */
-    const decide = (overrides: Record<string, ComputationDecision>): MigrationDecision[] => generated.requiredDecisions.flatMap(requirement =>
+    const decide = (overrides: Record<string, ComputationDecision>): ComputationReview[] => generated.requiredDecisions.flatMap(requirement =>
         requirement.kind === "computation"
             ? [{ kind: "computation" as const, id: requirement.id, dataContext: requirement.dataContext, decision: overrides[requirement.dataContext] ?? requirement.recommendedDecision, reason: "reviewed by test" }]
             : []);
@@ -208,12 +210,14 @@ describe("migration diff destructive scope under reviewed computation decisions"
         await db.close();
     });
 
-    test.each([
-        { label: "absent", decisions: undefined },
-        { label: "an empty list", decisions: [] },
-    ])("decisions $label: the changed Transform keeps the conservative assumption", async ({ decisions }) => {
-        const { db, controller, generated, derivedIds, hostIds } = await prepare(MIRROR_SHRINK);
-        const diff = await controller.generateMigrationDiff({ includeFunctionText: true, includeDestructiveScope: true, decisions });
+    test.each<{ label: string; pick: (decide: (overrides: Record<string, ComputationDecision>) => ComputationReview[]) => MigrationDecision[] | undefined }>([
+        { label: "absent", pick: () => undefined },
+        { label: "an empty list", pick: () => [] },
+        // Only the dictionary and the hard deletion are decided (their recommendation, `unchanged`).
+        { label: "given only downstream of the Transform", pick: decide => decide({}).filter(decision => decision.dataContext !== DERIVED_OUTPUT) },
+    ])("decisions $label: the undecided changed Transform keeps the conservative assumption", async ({ pick }) => {
+        const { db, controller, generated, derivedIds, hostIds, decide } = await prepare(MIRROR_SHRINK);
+        const diff = await controller.generateMigrationDiff({ includeFunctionText: true, includeDestructiveScope: true, decisions: pick(decide) });
         expect(scopeView(diff.safety.destructiveScopes)).toEqual(scopeView([
             { dataContext: DERIVED_OUTPUT, ids: [derivedIds.b] },
             { dataContext: HOST_IS_DELETED, ids: [hostIds.b] },

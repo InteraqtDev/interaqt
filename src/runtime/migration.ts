@@ -385,9 +385,10 @@ export type GenerateMigrationDiffOptions = {
     /**
      * Reviewed `computation` decisions to estimate the destructive scope under; other decision
      * kinds are ignored. The scope is then the one migrate() checks for the same decisions: a
-     * computation decided `unchanged` or `unrebuildable` is not rebuilt and does not cause its
-     * dependents to be rebuilt. A changed computation without a decision is assumed to rebuild
-     * its output, which is also the assumption when this option is absent.
+     * computation decided `unchanged` or `unrebuildable` starts no rebuild, so its dependents are
+     * rebuilt only when something else they depend on is. A changed computation without a
+     * decision is assumed to rebuild its output, which is also the assumption when this option
+     * is absent.
      */
     decisions?: MigrationDecision[];
 };
@@ -2532,10 +2533,11 @@ export function validateApprovedDiff(
 }
 
 /**
- * The computations a migration rebuilds under reviewed `computation` decisions: `changed`
- * rebuilds output, `state-only` rebuilds persisted state only, `unchanged` and `unrebuildable`
- * stay out of the plan. migrate() executes this selection and the diff estimates its destructive
- * scope with it, so the scope a reviewer approves is the one the migration checks.
+ * The starting points of a migration's rebuild under reviewed `computation` decisions: `changed`
+ * starts an output rebuild, `state-only` a state-only rebuild, `unchanged` and `unrebuildable`
+ * start nothing (buildAffectedRebuildPlan still rebuilds such a computation when something it
+ * depends on is rebuilt). migrate() executes this selection and the diff estimates its
+ * destructive scope with it, so the scope a reviewer approves is the one the migration checks.
  */
 function selectDecidedRebuild(nextManifest: MigrationManifest, decisions: MigrationDecision[]) {
     const changedComputations: ComputationManifest[] = [];
@@ -2565,6 +2567,7 @@ function selectDecidedRebuild(nextManifest: MigrationManifest, decisions: Migrat
  * With decisions, every decided computation follows the selection migrate() executes
  * (selectDecidedRebuild), including a computation whose signature did not change but which the
  * reviewer decided to rebuild; a changed computation without a decision keeps the assumption.
+ * The plan then propagates to dependents exactly as in migrate() (buildAffectedRebuildPlan).
  */
 export function buildDestructiveScopeRebuildPlan(
     previousManifest: MigrationManifest,

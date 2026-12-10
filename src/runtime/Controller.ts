@@ -1013,7 +1013,7 @@ export class Controller {
         //  （含链式依赖计算对上游收缩的级联删除），审批面从此可以一轮给出精确 ids。
         //  模拟不可行（MySQL / 缺 handler 等）时回退分析性一阶 scope。
         // The scope is estimated under the reviewed decisions when the caller has them: a
-        // computation decided unchanged is not rebuilt, so it cannot delete rows downstream.
+        // computation decided unchanged starts no rebuild, so rows downstream are not deleted on its account.
         const destructiveScopes = options.includeDestructiveScope === true
             ? (await getCascadeAwareDeletionScope(this, options.decisions
                 ? buildDestructiveScopeRebuildPlan(previousManifest, nextManifest, provisionalChangedComputations, changedDataContexts, options.decisions)
