@@ -1,5 +1,20 @@
 # Changelog
 
+## [Unreleased]
+
+Minor release: a new, optional argument of `generateMigrationDiff`. A call without it returns the same diff as 4.14.2.
+
+### Features
+
+* **migration:** `generateMigrationDiff({ includeDestructiveScope: true, decisions })` estimates the destructive scope under the
+  given `computation` decisions, with the same selection `migrate()` executes. A computation decided `unchanged` or
+  `unrebuildable` is not rebuilt, so it no longer makes its dependents report a scope. Before, the diff assumed that every changed
+  computation rebuilt its output: a Transform reviewed as `unchanged` still demanded a `destructive-scope` decision for a
+  hard-deletion property two hops downstream, a scope `migrate()` never checks. A computation the reviewer decides to rebuild is
+  included even when its signature did not change, and a changed computation without a decision keeps the conservative
+  assumption. The other review items of the diff do not depend on the decisions
+  ([one2x-ai/mesh#5372](https://github.com/one2x-ai/mesh/issues/5372)).
+
 ## [4.14.2](https://github.com/InteraqtDev/interaqt/compare/v4.14.1...v4.14.2) (2026-12-04)
 
 ### Bug Fixes
