@@ -1010,7 +1010,7 @@ describeIfPostgres("PostgreSQL migration-declared compatibility", () => {
     await db.close();
   });
 
-  test("a role without privileges on the model's tables reaches the same compatibility verdict as the owner", async () => {
+  test("a role allowed to read only the manifest table passes the superset check; its missing privilege surfaces as a permission error", async () => {
     const db = openDatabase("declared_restricted");
     await installAcceptModel(db);
     await migrateAcceptModel(db, { sku: true });
