@@ -382,6 +382,15 @@ export type MigrationDiffFile = {
 export type GenerateMigrationDiffOptions = {
     includeFunctionText?: boolean;
     includeDestructiveScope?: boolean;
+    /**
+     * Reviewed `computation` decisions to estimate the destructive scope under; other decision
+     * kinds are ignored. The scope is then the one migrate() checks for the same decisions: a
+     * computation decided `unchanged` or `unrebuildable` starts no rebuild, so its dependents are
+     * rebuilt only when something else they depend on is. A changed computation without a
+     * decision is assumed to rebuild its output, which is also the assumption when this option
+     * is absent.
+     */
+    decisions?: MigrationDecision[];
 };
 
 export type MigrationEventRebuildHandler = (context: {
@@ -2523,10 +2532,71 @@ export function validateApprovedDiff(
     }
 }
 
-export function getChangedComputationsFromApprovedDiff(previousManifest: MigrationManifest, nextManifest: MigrationManifest, approvedDiff: MigrationDiffFile) {
+/**
+ * The starting points of a migration's rebuild under reviewed `computation` decisions: `changed`
+ * starts an output rebuild, `state-only` a state-only rebuild, `unchanged` and `unrebuildable`
+ * start nothing (buildAffectedRebuildPlan still rebuilds such a computation when something it
+ * depends on is rebuilt). migrate() executes this selection and the diff estimates its
+ * destructive scope with it, so the scope a reviewer approves is the one the migration checks.
+ */
+function selectDecidedRebuild(nextManifest: MigrationManifest, decisions: MigrationDecision[]) {
     const changedComputations: ComputationManifest[] = [];
     const outputChangedIds = new Set<string>();
     const stateOnlyIds = new Set<string>();
+    const newById = new Map(nextManifest.computations.map(item => [item.id, item]));
+    for (const decision of decisions) {
+        if (decision.kind !== "computation") continue;
+        const computation = newById.get(decision.id);
+        if (!computation) continue;
+        if (decision.decision === "changed" || decision.decision === "state-only") {
+            changedComputations.push(computation);
+        }
+        if (decision.decision === "changed") {
+            outputChangedIds.add(decision.id);
+        }
+        if (decision.decision === "state-only") {
+            stateOnlyIds.add(decision.id);
+        }
+    }
+    return { changedComputations, outputChangedIds, stateOnlyIds };
+}
+
+/**
+ * The rebuild plan the diff's destructive scope is estimated under. Without decisions every
+ * changed computation is assumed to rebuild its output, so the review cannot miss a deletion.
+ * With decisions, every decided computation follows the selection migrate() executes
+ * (selectDecidedRebuild), including a computation whose signature did not change but which the
+ * reviewer decided to rebuild; a changed computation without a decision keeps the assumption.
+ * The plan then propagates to dependents exactly as in migrate() (buildAffectedRebuildPlan).
+ */
+export function buildDestructiveScopeRebuildPlan(
+    previousManifest: MigrationManifest,
+    nextManifest: MigrationManifest,
+    changedComputations: ComputationManifest[],
+    changedDataContexts: string[],
+    decisions: MigrationDecision[] = [],
+): ComputationRebuildItem[] {
+    const decided = decisions.filter((decision): decision is Extract<MigrationDecision, { kind: "computation" }> => decision.kind === "computation");
+    const decidedIds = new Set(decided.map(decision => decision.id));
+    const assumed: MigrationDecision[] = [
+        ...decided,
+        ...changedComputations.filter(computation => !decidedIds.has(computation.id)).map(computation => ({
+            kind: "computation" as const,
+            id: computation.id,
+            dataContext: computation.dataContext,
+            decision: "changed" as const,
+            reason: "no reviewed decision: assumed to rebuild its output",
+        })),
+    ];
+    const selection = selectDecidedRebuild(nextManifest, assumed);
+    return buildAffectedRebuildPlan(previousManifest, nextManifest, selection.changedComputations, changedDataContexts, {
+        outputChangedIds: selection.outputChangedIds,
+        stateOnlyIds: selection.stateOnlyIds,
+    });
+}
+
+export function getChangedComputationsFromApprovedDiff(previousManifest: MigrationManifest, nextManifest: MigrationManifest, approvedDiff: MigrationDiffFile) {
+    const { changedComputations, outputChangedIds, stateOnlyIds } = selectDecidedRebuild(nextManifest, approvedDiff.decisions);
     const newById = new Map(nextManifest.computations.map(item => [item.id, item]));
     const hasApprovedScopedSequenceSeed = (computation: ComputationManifest) => approvedDiff.decisions.some(decision =>
         decision.kind === "scoped-sequence-seed" &&
@@ -2540,23 +2610,6 @@ export function getChangedComputationsFromApprovedDiff(previousManifest: Migrati
         computation.allocation?.kind === "scoped-sequence" &&
         !computation.allocation.initializeFrom
     );
-    for (const decision of approvedDiff.decisions) {
-        if (decision.kind !== "computation") continue;
-        const computation = newById.get(decision.id);
-        if (!computation) continue;
-        if (decision.decision === "unrebuildable") {
-            continue;
-        }
-        if (decision.decision === "changed" || decision.decision === "state-only") {
-            changedComputations.push(computation);
-        }
-        if (decision.decision === "changed") {
-            outputChangedIds.add(decision.id);
-        }
-        if (decision.decision === "state-only") {
-            stateOnlyIds.add(decision.id);
-        }
-    }
     for (const computation of nextManifest.computations) {
         if (!previousManifest.computations.some(item => item.id === computation.id) && !changedComputations.some(item => item.id === computation.id)) {
             const approvedUnrebuildable = approvedDiff.decisions.some(decision =>
