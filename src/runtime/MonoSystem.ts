@@ -95,6 +95,20 @@ type StorageTransactionContext = {
     eventArrayBaselines?: Map<RecordMutationEvent[], number>
 }
 
+// PostgreSQL catalog reads for existing tables and columns. information_schema.tables / .columns list only
+// the objects the connected role owns or holds a privilege on, so a restricted role would see existing
+// tables as missing. pg_catalog lists every relation. The relation kinds are the ones information_schema
+// covers (tables, partitioned tables, views, foreign tables); a domain column reports its base type (udt_name).
+const POSTGRES_PUBLIC_RELATIONS = `FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'f')`
+const POSTGRES_PUBLIC_COLUMNS = `FROM pg_catalog.pg_attribute a
+    JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+    LEFT JOIN pg_catalog.pg_type bt ON t.typtype = 'd' AND bt.oid = t.typbasetype
+    WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'f') AND a.attnum > 0 AND NOT a.attisdropped`
+
 class MonoStorage implements Storage{
     public map!: DBSetup["map"]
     public queryHandle?: EntityQueryHandle
@@ -1032,7 +1046,7 @@ RETURNING "lastValue" AS value`,
         const dialect = getSchemaDialect(this.db).name
         if (dialect === 'postgres') {
             const rows = await this.db.query<{ table_name: string }>(
-                `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'`,
+                `SELECT c.relname AS table_name ${POSTGRES_PUBLIC_RELATIONS}`,
                 [],
                 'migration list tables'
             )
@@ -1061,7 +1075,7 @@ RETURNING "lastValue" AS value`,
         const dialect = getSchemaDialect(this.db).name
         if (dialect === 'postgres') {
             const rows = await this.db.query<{ column_name: string }>(
-                `SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = $1`,
+                `SELECT a.attname AS column_name ${POSTGRES_PUBLIC_COLUMNS} AND c.relname = $1`,
                 [tableName],
                 `migration list columns ${tableName}`
             )
@@ -1090,7 +1104,7 @@ RETURNING "lastValue" AS value`,
         const dialect = getSchemaDialect(this.db).name
         if (dialect === 'postgres') {
             const rows = await this.db.query<{ column_name: string, udt_name: string }>(
-                `SELECT column_name, udt_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = $1`,
+                `SELECT a.attname AS column_name, COALESCE(bt.typname, t.typname) AS udt_name ${POSTGRES_PUBLIC_COLUMNS} AND c.relname = $1`,
                 [tableName],
                 `schema superset column types ${tableName}`
             )
