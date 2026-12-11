@@ -1,5 +1,15 @@
 # Changelog
 
+## [4.15.0](https://github.com/InteraqtDev/interaqt/compare/v4.14.2...v4.15.0) (2026-12-11)
+
+### Features
+
+* **migration:** estimate the diff's destructive scope under reviewed computation decisions ([bc8bcbc](https://github.com/InteraqtDev/interaqt/commit/bc8bcbcbb7f1b8bf4091a1497adcce6af1472302)), closes [one2x-ai/mesh#5372](https://github.com/one2x-ai/mesh/issues/5372)
+
+### Bug Fixes
+
+* **runtime:** read existing PostgreSQL tables and columns from pg_catalog, independent of the role's privileges ([c73dde3](https://github.com/InteraqtDev/interaqt/commit/c73dde3b2e3ac0230f14cc54da4424b6f58d8b19))
+
 ## [Unreleased]
 
 Minor release: a new, optional argument of `generateMigrationDiff`. A call without it returns the same diff as 4.14.2.
