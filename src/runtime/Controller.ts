@@ -1369,17 +1369,34 @@ export class Controller {
         }
     }
     async applyInitialValue(dataContext: PropertyDataContext, result: unknown, record: Record<string, unknown>) {
-        if (result instanceof ComputationResultSkip) return
-        this.assertNotComputationEnvelope(dataContext, result)
-
-        if (dataContext.id.name === HARD_DELETION_PROPERTY_NAME && result) {
+        if (dataContext.id.name === HARD_DELETION_PROPERTY_NAME && result && !(result instanceof ComputationResultSkip)) {
+            this.assertNotComputationEnvelope(dataContext, result)
             await this.system.storage.delete(dataContext.host.name!, BoolExp.atom({key: 'id', value: ['=', record.id]}))
             return
         }
+        await this.applyInitialValues([[dataContext, result]], record)
+    }
+    /**
+     * Apply several property initial values of one freshly created record in a single write.
+     * Same semantics as applyInitialValue per value (skip / envelope checks, internal write path,
+     * written fields folded back into `record`). All data contexts must share the record's host.
+     * A truthy hard-deletion initial value deletes the record and must go through applyInitialValue.
+     */
+    async applyInitialValues(entries: Array<[PropertyDataContext, unknown]>, record: Record<string, unknown>) {
+        const values: Record<string, unknown> = {}
+        let hostName: string | undefined
+        for (const [dataContext, result] of entries) {
+            if (result instanceof ComputationResultSkip) continue
+            this.assertNotComputationEnvelope(dataContext, result)
+            assert(hostName === undefined || hostName === dataContext.host.name, `initial values of one write must share the host record, got ${hostName} and ${dataContext.host.name}`)
+            hostName = dataContext.host.name!
+            values[dataContext.id.name] = result
+        }
+        if (hostName === undefined) return
         const events: RecordMutationEvent[] = []
-        await this.system.storage.updateInternal(dataContext.host.name!, BoolExp.atom({key: 'id', value: ['=', record.id]}), {[dataContext.id.name]: result}, events)
+        await this.system.storage.updateInternal(hostName, BoolExp.atom({key: 'id', value: ['=', record.id]}), values, events)
         for (const event of events) {
-            if (event.type === 'update' && event.recordName === dataContext.host.name && event.record?.id === record.id) {
+            if (event.type === 'update' && event.recordName === hostName && event.record?.id === record.id) {
                 Object.assign(record, event.record)
             }
         }

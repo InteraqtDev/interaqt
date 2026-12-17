@@ -384,6 +384,13 @@ export interface DataBasedComputation {
     dataDeps: {[key: string]: DataDep}
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     getInitialValue?: (...args: any[]) => unknown
+    /**
+     * property computation 声明：getInitialValue 不读取宿主记录上其他属性的值，也不读取宿主行。
+     * 声明为 true 的初始值与同一条新记录的其他此类初始值合并为一次写入（见
+     * Scheduler.buildPropertyInitialValueListener）；未声明的按声明顺序单独写入，
+     * 能看到之前的初始值写入结果。
+     */
+    initialValueIndependent?: boolean
     useLastValue?: boolean
     primaryDataDepKeys?: string[]
     planIncremental?: (
@@ -424,6 +431,13 @@ export interface EventBasedComputation {
     useLastValue?: boolean
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     getInitialValue?: (...args: any[]) => unknown
+    /**
+     * property computation 声明：getInitialValue 不读取宿主记录上其他属性的值，也不读取宿主行。
+     * 声明为 true 的初始值与同一条新记录的其他此类初始值合并为一次写入（见
+     * Scheduler.buildPropertyInitialValueListener）；未声明的按声明顺序单独写入，
+     * 能看到之前的初始值写入结果。
+     */
+    initialValueIndependent?: boolean
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     computeDirtyRecords?: (...args: any[]) => Promise<Record<string, unknown>[]|undefined>
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
