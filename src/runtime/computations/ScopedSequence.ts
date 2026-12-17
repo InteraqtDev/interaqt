@@ -11,12 +11,20 @@ export class PropertyScopedSequenceHandle implements DataBasedComputation {
     useLastValue = false
     dataDeps: { [key: string]: DataDep } = {}
     state = {}
+    // match 只能读创建时稳定的输入字段（validateMatchInputFields）；scope 读到带 computation 或
+    //  computed 的属性时，取值依赖同一记录上其他初始值的写入结果，不能与它们合并写入。
+    initialValueIndependent: boolean
 
     constructor(public controller: Controller, public args: ScopedSequenceInstance, public dataContext: PropertyDataContext) {
         if (dataContext.id.type !== 'number') {
             throw new Error(`ScopedSequence property ${dataContext.host.name}.${dataContext.id.name} must have type "number"`)
         }
         this.validateMatchInputFields()
+        const hostProperties = (dataContext.host as { properties?: Array<{ name?: string; computation?: unknown; computed?: unknown }> }).properties || []
+        this.initialValueIndependent = (args.scope || []).every(item => {
+            const property = hostProperties.find(candidate => candidate.name === item.path.split('.')[0])
+            return !property?.computation && !property?.computed
+        })
         const db = (controller.system.storage as unknown as { db?: { atomicSequenceCapability?: unknown; setupScopedSequenceState?: unknown } }).db
         if (!db?.atomicSequenceCapability || typeof db.setupScopedSequenceState !== 'function') {
             throw new Error(`ScopedSequence is not supported by the current storage driver`)

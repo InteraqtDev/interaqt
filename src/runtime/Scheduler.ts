@@ -1,8 +1,8 @@
 import { projectOldRecord } from "../storage/erstorage/oldRecordExclusion.js";
 import { AttributeQueryData, MatchExp, type MatchExpressionData } from "@storage";
-import { Entity, Property, Relation, EntityInstance, RelationInstance, PropertyInstance, IInstance, DictionaryInstance } from "@core";
+import { Entity, Property, Relation, EntityInstance, RelationInstance, PropertyInstance, IInstance, DictionaryInstance, BoolExp } from "@core";
 import { DataBasedEntityEventsSourceMap, EventBasedEntityEventsSourceMap, type EtityMutationEvent } from "./ComputationSourceMap.js";
-import { Controller } from "./Controller.js";
+import { Controller, HARD_DELETION_PROPERTY_NAME } from "./Controller.js";
 import { DataContext, PropertyDataContext, EntityDataContext, RelationDataContext } from "./computations/Computation.js";
 import { assert } from "./util.js";
 import {
@@ -357,35 +357,109 @@ export class Scheduler {
         }
         this.controller.system.storage.dict.registerDefaults?.(dictDefaults)
     }
-    private buildPropertyDefaultValueListeners(): RecordMutationCallback[] {
-        const listeners: RecordMutationCallback[] = []
+    /**
+     * property computation 的初始值：监听宿主 record 的创建事件，写入各属性的初始值。
+     *
+     * 按 computation 的注册顺序分组：连续的、可合并的初始值成一组，同一条新记录在组内只写一次
+     * （一次读 + 一次 UPDATE，而不是每个属性各一次）；不可合并的单独成组，沿用逐个写入。
+     * 组与组之间保持原顺序，不可合并的初始值因此仍能看到它之前的全部初始值写入结果。
+     *
+     * 可合并的条件（见 canMergeInitialValue）：
+     *  - handle 声明 initialValueIndependent（不读宿主记录的其他属性、不读宿主行），
+     *    组内先求值后写入与逐个「求值、写入」得到相同的值；
+     *  - 不是硬删除属性（初始值可能删除记录）；
+     *  - 不出现在任何 filtered entity / relation 的谓词里，宿主也没有出现在谓词里的 computed 属性：
+     *    这样合并写入不产生成员资格事件，与逐个写入时产生的派生事件（数量、内容、顺序）一致。
+     *
+     * 初始值写入属于创建语义，走内部写路径（Controller.applyInitialValues），结果并入 create
+     * 事件的 record，不产生业务 update 事件。
+     */
+    private buildPropertyInitialValueListener(): RecordMutationCallback[] {
+        const computations: Computation[] = []
         for(const computation of this.computationsHandles.values()) {
-            if(computation.getInitialValue) {
-                if (computation.dataContext.type==='property') {
-                    // property 的默认值需要在 scheduler 监听 property 的 record 创建事件，来设置默认值。
-                    // 监听 record 的创建事件，来设置默认值。
-                    const propertyDataContext = computation.dataContext as PropertyDataContext
+            if(computation.getInitialValue && computation.dataContext.type==='property') {
+                const propertyDataContext = computation.dataContext as PropertyDataContext
+                // assertion: 有 computation 的 property 就不能有原本的 defaultValue 了，因为会被 computation 的 getInitialValue 覆盖。
+                assert(!propertyDataContext.id.defaultValue, `${propertyDataContext.host.name}.${propertyDataContext.id.name} property should not have a defaultValue, because it will be overridden by computation`)
+                computations.push(computation)
+            }
+        }
+        if (!computations.length) return []
 
-                    // assertion: 有 computation 的 property 就不能有原本的 defaultValue 了，因为会被 computation 的 getInitialValue 覆盖。
-                    assert(!propertyDataContext.id.defaultValue, `${propertyDataContext.host.name}.${propertyDataContext.id.name} property should not have a defaultValue, because it will be overridden by computation`)
+        const filterPredicateNames = this.collectFilterPredicateNames()
+        const groups: Array<{ merged: boolean, computations: Computation[] }> = []
+        for (const computation of computations) {
+            const merged = this.canMergeInitialValue(computation, filterPredicateNames)
+            const lastGroup = groups[groups.length - 1]
+            if (merged && lastGroup?.merged) {
+                lastGroup.computations.push(computation)
+            } else {
+                groups.push({ merged, computations: [computation] })
+            }
+        }
 
-                    // TODO 未来合成一个 listener ?
-                    listeners.push(async (mutationEvents) => {
-                        for(let mutationEvent of mutationEvents){
+        return [async (mutationEvents) => {
+            for (const group of groups) {
+                if (group.merged) {
+                    // 先按原顺序（computation 优先、事件其次）求值，再按记录各写一次。
+                    const valuesByRecord = new Map<Record<string, unknown>, Array<[PropertyDataContext, unknown]>>()
+                    for (const computation of group.computations) {
+                        const propertyDataContext = computation.dataContext as PropertyDataContext
+                        for (const mutationEvent of mutationEvents) {
                             if (mutationEvent.type === 'create' && mutationEvent.recordName === propertyDataContext.host.name) {
-                                const defaultValue = await computation.getInitialValue?.(mutationEvent.record)
-                                if (defaultValue !== undefined) {
-                                    // 初始值回写属于创建语义，走内部写路径并把结果并入 create 事件的 record，
-                                    // 不产生可被计算消费的业务 update 事件（否则会误触发监听宿主 update 的 StateMachine 等计算）。
-                                    await this.controller.applyInitialValue(propertyDataContext, defaultValue, mutationEvent.record!)
+                                const initialValue = await computation.getInitialValue!(mutationEvent.record)
+                                if (initialValue !== undefined) {
+                                    const entries = valuesByRecord.get(mutationEvent.record!) ?? []
+                                    entries.push([propertyDataContext, initialValue])
+                                    valuesByRecord.set(mutationEvent.record!, entries)
                                 }
                             }
                         }
-                    })
+                    }
+                    for (const [record, entries] of valuesByRecord) {
+                        await this.controller.applyInitialValues(entries, record)
+                    }
+                } else {
+                    const computation = group.computations[0]
+                    const propertyDataContext = computation.dataContext as PropertyDataContext
+                    for (const mutationEvent of mutationEvents) {
+                        if (mutationEvent.type === 'create' && mutationEvent.recordName === propertyDataContext.host.name) {
+                            const initialValue = await computation.getInitialValue!(mutationEvent.record)
+                            if (initialValue !== undefined) {
+                                await this.controller.applyInitialValue(propertyDataContext, initialValue, mutationEvent.record!)
+                            }
+                        }
+                    }
                 }
             }
+        }]
+    }
+    private canMergeInitialValue(computation: Computation, filterPredicateNames: Set<string>) {
+        const propertyDataContext = computation.dataContext as PropertyDataContext
+        if (!computation.initialValueIndependent) return false
+        if (propertyDataContext.id.name === HARD_DELETION_PROPERTY_NAME) return false
+        if (filterPredicateNames.has(propertyDataContext.id.name)) return false
+        const hostProperties = (propertyDataContext.host as { properties?: PropertyInstance[] }).properties || []
+        return !hostProperties.some(property => property.computed && filterPredicateNames.has(property.name))
+    }
+    /**
+     * 所有 filtered entity / relation 谓词里出现过的路径段名（含 exist 子查询）。
+     * 按名字取并集是保守的上界：同名属性一律视为可能影响成员资格。
+     */
+    private collectFilterPredicateNames() {
+        const names = new Set<string>()
+        const collect = (value: unknown) => {
+            if (value instanceof BoolExp) return collect(value.raw)
+            if (Array.isArray(value)) return value.forEach(collect)
+            if (!value || typeof value !== 'object') return
+            const item = value as { key?: unknown }
+            if (typeof item.key === 'string') item.key.split('.').forEach(segment => names.add(segment))
+            Object.values(value).forEach(collect)
         }
-        return listeners
+        for (const record of this.controller.system.storage.schema.records) {
+            if (record.isFiltered) collect(record.resolvedMatchExpression)
+        }
+        return names
     }
     async setupGlobalComputationDefaultValue() {
         for(const computation of this.computationsHandles.values()) {
@@ -1732,7 +1806,7 @@ export class Scheduler {
             //  全部构建成功后才注销旧的、注册新的。如果先注销再构建，构建中途抛出会留下一个
             //  「零监听」的静默系统——事实写入照常、所有增量计算冻结、无任何后续报错。
             const listeners = [
-                ...this.buildPropertyDefaultValueListeners(),
+                ...this.buildPropertyInitialValueListener(),
                 this.buildComputationMutationListener()
             ]
             // 幂等：重复 setup（或 migrate 后的重建）注销上一次注册的 listener，否则同一 mutation 会触发多次计算。

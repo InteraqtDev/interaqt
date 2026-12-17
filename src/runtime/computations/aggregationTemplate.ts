@@ -276,6 +276,8 @@ export abstract class PropertyRelationAggregationHandle<V extends AggregationIte
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     state!: any
     useLastValue: boolean = false
+    // 初始值是常量（空集合的聚合结果），不读取宿主记录。
+    initialValueIndependent = true
     dataDeps: { [key: string]: DataDep } = {}
     primaryDataDepKeys = ['_current']
     relation!: RelationInstance

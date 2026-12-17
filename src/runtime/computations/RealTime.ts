@@ -117,6 +117,8 @@ export class PropertyRealTimeComputation implements DataBasedComputation {
     incrementalPatchCompute?: (...args: any[]) => Promise<ComputationResult|ComputationResultPatch|ComputationResultPatch[]|undefined>;
     dataDeps: {[key: string]: DataDep}
     useLastValue = false;
+    // 初始值是常量，不读取宿主记录。
+    initialValueIndependent = true
     callback: (now: Expression, dataDeps: Record<string, unknown>) => Promise<Expression|Inequality|Equation>
     nextRecomputeTime?: (now: number, dataDeps: Record<string, unknown>) => number
     isResultNumber: boolean
