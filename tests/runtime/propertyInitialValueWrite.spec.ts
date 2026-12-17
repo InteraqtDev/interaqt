@@ -1,7 +1,7 @@
 import { describe, expect, test } from "vitest";
 import { Controller, Custom, Entity, KlassByName, MatchExp, MonoSystem, Property, StateMachine, StateNode } from 'interaqt';
 import type { RecordMutationEvent } from 'interaqt';
-import { PGLiteDB, SQLiteDB } from '@drivers';
+import { PGLiteDB, PostgreSQLDB, SQLiteDB } from '@drivers';
 import { recordDatabaseStatements } from './helpers/perfProbe.js';
 
 /**
@@ -13,17 +13,25 @@ import { recordDatabaseStatements } from './helpers/perfProbe.js';
  * （Custom.getInitialValue）和 filtered entity 谓词引用的属性仍逐个写入，并保持原顺序。
  */
 
-const drivers = [
+// 设置 INTERAQT_POSTGRES_DATABASE 时同时在真 PostgreSQL 上计数（独占库名，见 postgresql*.spec）。
+const postgresDatabase = process.env.INTERAQT_POSTGRES_DATABASE ? `${process.env.INTERAQT_POSTGRES_DATABASE}_initialvaluecount` : ''
+const drivers: Array<[string, () => SQLiteDB | PGLiteDB | PostgreSQLDB]> = [
     ['SQLite', () => new SQLiteDB()],
     ['PGLite', () => new PGLiteDB()],
-] as const
+    ...(postgresDatabase ? [['PostgreSQL', () => new PostgreSQLDB(postgresDatabase, {
+        host: process.env.PGHOST,
+        port: process.env.PGPORT ? Number(process.env.PGPORT) : undefined,
+        user: process.env.PGUSER,
+        password: process.env.PGPASSWORD,
+    })] as [string, () => PostgreSQLDB]] : []),
+]
 
 function stateMachineProperty(name: string, stateName: string) {
     const state = StateNode.create({ name: stateName })
     return Property.create({ name, type: 'string', computation: StateMachine.create({ states: [state], transfers: [], initialState: state }) })
 }
 
-async function setupController(createDatabase: () => SQLiteDB | PGLiteDB, entities: ReturnType<typeof Entity.create>[]) {
+async function setupController(createDatabase: () => SQLiteDB | PGLiteDB | PostgreSQLDB, entities: ReturnType<typeof Entity.create>[]) {
     const db = createDatabase()
     const system = new MonoSystem(db)
     system.conceptClass = KlassByName
