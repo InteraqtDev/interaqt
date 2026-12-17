@@ -1388,6 +1388,7 @@ export class Controller {
         for (const [dataContext, result] of entries) {
             if (result instanceof ComputationResultSkip) continue
             this.assertNotComputationEnvelope(dataContext, result)
+            assert(!(dataContext.id.name === HARD_DELETION_PROPERTY_NAME && result), `${dataContext.host.name}.${dataContext.id.name} is the hard-deletion property: a truthy initial value deletes the record and must be applied by applyInitialValue`)
             assert(hostName === undefined || hostName === dataContext.host.name, `initial values of one write must share the host record, got ${hostName} and ${dataContext.host.name}`)
             hostName = dataContext.host.name!
             values[dataContext.id.name] = result
