@@ -140,7 +140,7 @@ handle 声明 `initialValueIndependent = true` 后，与前后相邻的同类初
 - `getInitialValue` 不读宿主记录上其他属性的值（只读本属性在创建载荷里的值，或完全不读记录）；
 - 不读宿主行本身（不通过 storage 查询这条新记录）。
 
-常量初始值（聚合的空集合结果、RealTime）和只由初始状态决定的 StateMachine 属于此类；`Custom` 和读取任意记录字段的 handle 不要声明。即使声明了，被 filtered entity / relation 谓词引用的属性（或宿主有被谓词引用的 `computed` 属性）、硬删除属性仍逐个写入，以保持成员资格事件和删除语义不变（见 `Scheduler.buildPropertyInitialValueListener`）。
+常量初始值（聚合的空集合结果、RealTime）和只由初始状态决定的 StateMachine 属于此类；`ScopedSequence` 按 scope 决定：scope 路径指向带 computation 或 `computed` 的属性时不声明，否则声明；`Custom` 和读取任意记录字段的 handle 不要声明。即使声明了，被 filtered entity / relation 谓词引用的属性（或宿主有被谓词引用的 `computed` 属性）、硬删除属性仍逐个写入，以保持成员资格事件和删除语义不变（见 `Scheduler.buildPropertyInitialValueListener`）。
 
 ## 实现示例
 
