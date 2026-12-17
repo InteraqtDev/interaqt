@@ -1,5 +1,6 @@
 import { describe, expect, test } from "vitest";
-import { Controller, Custom, Entity, KlassByName, MatchExp, MonoSystem, Property, StateMachine, StateNode } from 'interaqt';
+import { Controller, Custom, Entity, HARD_DELETION_PROPERTY_NAME, KlassByName, MatchExp, MonoSystem, Property, ScopedSequence, StateMachine, StateNode } from 'interaqt';
+import type { PropertyDataContext } from 'interaqt';
 import type { RecordMutationEvent } from 'interaqt';
 import { PGLiteDB, PostgreSQLDB, SQLiteDB } from '@drivers';
 import { recordDatabaseStatements } from './helpers/perfProbe.js';
@@ -146,6 +147,85 @@ describe.each(drivers)('property initial values on create (%s)', (_driverName, c
 
         const members = await system.storage.find('IVOpenTask', undefined, undefined, ['id'])
         expect(members.map(member => member.id)).toEqual([created.id])
+        await system.destroy()
+    })
+
+    test('a computed property referenced by a filtered entity keeps the initial values of its host on their own writes', async () => {
+        const Task = Entity.create({
+            name: 'IVComputedFilterTask',
+            properties: [
+                Property.create({ name: 'title', type: 'string' }),
+                stateMachineProperty('stage', 'draft'),
+                Property.create({ name: 'label', type: 'string', computed: (record: { stage?: string }) => `L:${record.stage ?? 'none'}` }),
+                stateMachineProperty('priority', 'normal'),
+            ],
+        })
+        const DraftTask = Entity.create({
+            name: 'IVDraftTask',
+            baseEntity: Task,
+            matchExpression: MatchExp.atom({ key: 'label', value: ['=', 'L:draft'] }),
+        })
+        const { db, system } = await setupController(createDatabase, [Task, DraftTask])
+
+        const observed: Array<{ type: string, recordName: string, record: Record<string, unknown> }> = []
+        system.storage.listen(async (mutationEvents) => {
+            for (const event of mutationEvents) {
+                observed.push({ type: event.type, recordName: event.recordName, record: { ...event.record } })
+            }
+        })
+        const statements = recordDatabaseStatements(db)
+        const created = await system.storage.create('IVComputedFilterTask', { title: 't' })
+
+        // 成员资格事件在 stage 写入后产生，此时 priority 尚未写入（与逐个写入一致）。
+        expect(observed.map(event => [event.type, event.recordName])).toEqual([
+            ['create', 'IVDraftTask'],
+            ['create', 'IVComputedFilterTask'],
+        ])
+        expect(observed[0].record).toMatchObject({ id: created.id, stage: 'draft', label: 'L:draft' })
+        expect(observed[0].record.priority ?? null).toBeNull()
+        expect(observed[1].record).toMatchObject({ id: created.id, stage: 'draft', label: 'L:draft', priority: 'normal' })
+        // stage 的写入改变谓词引用的 computed label：stage、priority 各自写入
+        expect(initialValueUpdates(statements, 'IVComputedFilterTask')).toBe(2)
+        await system.destroy()
+    })
+
+    test('a ScopedSequence whose scope reads another initial value is written after it', async () => {
+        const Item = Entity.create({
+            name: 'IVScopedItem',
+            properties: [
+                Property.create({ name: 'title', type: 'string' }),
+                stateMachineProperty('stage', 'draft'),
+                Property.create({
+                    name: 'serial',
+                    type: 'number',
+                    computation: ScopedSequence.create({
+                        name: 'IVScopedItemSerial',
+                        scope: [{ name: 'stage', type: 'string', path: 'stage' }],
+                    }),
+                }),
+            ],
+        })
+        const { db, system } = await setupController(createDatabase, [Item])
+
+        const statements = recordDatabaseStatements(db)
+        const first = await system.storage.create('IVScopedItem', { title: 'a' })
+        const second = await system.storage.create('IVScopedItem', { title: 'b' })
+        expect(initialValueUpdates(statements, 'IVScopedItem')).toBe(4)
+        const stored = await system.storage.find('IVScopedItem', MatchExp.atom({ key: 'id', value: ['in', [first.id, second.id]] }), undefined, ['id', 'stage', 'serial'])
+        expect(stored.map(item => [item.stage, item.serial]).sort()).toEqual([['draft', 1], ['draft', 2]])
+        await system.destroy()
+    })
+
+    test('merged initial values reject a truthy hard-deletion value', async () => {
+        const deletion = Property.create({ name: HARD_DELETION_PROPERTY_NAME, type: 'boolean' })
+        const Note = Entity.create({ name: 'IVHardDeleteNote', properties: [Property.create({ name: 'title', type: 'string' }), deletion] })
+        const { system, controller } = await setupController(createDatabase, [Note])
+        const created = await system.storage.create('IVHardDeleteNote', { title: 't' })
+        const dataContext = { type: 'property', host: Note, id: deletion } as unknown as PropertyDataContext
+        // 合并写入只会把 true 写进列；删除记录必须走 applyInitialValue
+        await expect(controller.applyInitialValues([[dataContext, true]], { ...created })).rejects.toThrow(/hard-deletion property/)
+        const stored = await system.storage.findOne('IVHardDeleteNote', MatchExp.atom({ key: 'id', value: ['=', created.id] }), undefined, ['id', HARD_DELETION_PROPERTY_NAME])
+        expect(stored[HARD_DELETION_PROPERTY_NAME] ?? false).toBe(false)
         await system.destroy()
     })
 })
