@@ -368,7 +368,7 @@ export class Scheduler {
      *  - handle 声明 initialValueIndependent（不读宿主记录的其他属性、不读宿主行），
      *    组内先求值后写入与逐个「求值、写入」得到相同的值；
      *  - 不是硬删除属性（初始值可能删除记录）；
-     *  - 不出现在任何 filtered entity / relation 的谓词里，宿主也没有出现在谓词里的 computed 属性：
+     *  - 不出现在任何 filtered entity / relation 的谓词里，宿主（含其基础记录）也没有出现在谓词里的 computed 属性：
      *    这样合并写入不产生成员资格事件，与逐个写入时产生的派生事件（数量、内容、顺序）一致。
      *
      * 初始值写入属于创建语义，走内部写路径（Controller.applyInitialValues），结果并入 create
@@ -439,8 +439,12 @@ export class Scheduler {
         if (!computation.initialValueIndependent) return false
         if (propertyDataContext.id.name === HARD_DELETION_PROPERTY_NAME) return false
         if (filterPredicateNames.has(propertyDataContext.id.name)) return false
-        const hostProperties = (propertyDataContext.host as { properties?: PropertyInstance[] }).properties || []
-        return !hostProperties.some(property => property.computed && filterPredicateNames.has(property.name))
+        // filtered entity / relation 上声明的属性写的是基础记录，基础记录的 computed 属性同样会随之重算。
+        type FilteredHost = { properties?: PropertyInstance[], baseEntity?: FilteredHost, baseRelation?: FilteredHost }
+        for (let host = propertyDataContext.host as FilteredHost | undefined; host; host = host.baseEntity ?? host.baseRelation) {
+            if (host.properties?.some(property => property.computed && filterPredicateNames.has(property.name))) return false
+        }
+        return true
     }
     /**
      * 所有 filtered entity / relation 谓词里出现过的路径段名（含 exist 子查询）。

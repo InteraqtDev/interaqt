@@ -385,7 +385,8 @@ export interface DataBasedComputation {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     getInitialValue?: (...args: any[]) => unknown
     /**
-     * property computation 声明：getInitialValue 不读取宿主记录上其他属性的值，也不读取宿主行。
+     * property computation 声明：getInitialValue 不读取宿主记录上其他属性的值，
+     * 也不经 storage 读取宿主行或同批创建的其他记录。
      * 声明为 true 的初始值与同一条新记录的其他此类初始值合并为一次写入（见
      * Scheduler.buildPropertyInitialValueListener）；未声明的按声明顺序单独写入，
      * 能看到之前的初始值写入结果。
@@ -432,7 +433,8 @@ export interface EventBasedComputation {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     getInitialValue?: (...args: any[]) => unknown
     /**
-     * property computation 声明：getInitialValue 不读取宿主记录上其他属性的值，也不读取宿主行。
+     * property computation 声明：getInitialValue 不读取宿主记录上其他属性的值，
+     * 也不经 storage 读取宿主行或同批创建的其他记录。
      * 声明为 true 的初始值与同一条新记录的其他此类初始值合并为一次写入（见
      * Scheduler.buildPropertyInitialValueListener）；未声明的按声明顺序单独写入，
      * 能看到之前的初始值写入结果。

@@ -23,20 +23,15 @@ const dbOptions = {
     password: process.env.PGPASSWORD,
 };
 
-function createModel(failures: { stage: boolean }) {
-    const created = StateNode.create({
-        name: 'new',
-        computeValue: () => {
-            if (failures.stage) throw new Error('stage initial value failed')
-            return 'new'
-        },
-    })
+function createModel() {
+    const created = StateNode.create({ name: 'new' })
     const normal = StateNode.create({ name: 'normal' })
     const Order = Entity.create({
         name: 'IVPgOrder',
         properties: [
             Property.create({ name: 'title', type: 'string' }),
             Property.create({ name: 'region', type: 'string' }),
+            Property.create({ name: 'zone', type: 'string' }),
             Property.create({
                 name: 'serial',
                 type: 'number',
@@ -46,6 +41,15 @@ function createModel(failures: { stage: boolean }) {
                 }),
             }),
             Property.create({ name: 'stage', type: 'string', computation: StateMachine.create({ states: [created], transfers: [], initialState: created }) }),
+            // 与 serial、stage 同在合并组内：创建载荷缺 zone 时求值失败，此时 serial 已分配。
+            Property.create({
+                name: 'zoneSerial',
+                type: 'number',
+                computation: ScopedSequence.create({
+                    name: 'IVPgOrderZoneSerial',
+                    scope: [{ name: 'zone', type: 'string', path: 'zone' }],
+                }),
+            }),
             Property.create({ name: 'stageLabel', type: 'string', computed: (record: { stage?: string }) => `stage:${record.stage ?? 'none'}` }),
             Property.create({
                 name: 'reference',
@@ -73,13 +77,12 @@ function createModel(failures: { stage: boolean }) {
 }
 
 async function setup() {
-    const failures = { stage: false }
-    const { entities, relations } = createModel(failures)
+    const { entities, relations } = createModel()
     const system = new MonoSystem(new PostgreSQLDB(database, dbOptions))
     system.conceptClass = KlassByName
     const controller = new Controller({ system, entities, relations, eventSources: [] })
     await controller.setup(true)
-    return { system, failures }
+    return { system }
 }
 
 const expectedValues = (title: string, region: string, serial: number) => ({
@@ -93,11 +96,17 @@ const expectedValues = (title: string, region: string, serial: number) => ({
     lineCount: 0,
 })
 
+const failureMessages = (error: unknown): string => {
+    const messages: string[] = []
+    for (let current = error as (Error & { cause?: unknown, causedBy?: unknown }) | undefined; current; current = (current.cause ?? current.causedBy) as typeof current) messages.push(current.message)
+    return messages.join('\n')
+}
+
 describeIfPostgres('property initial values on create (PostgreSQL)', () => {
     test('concurrent creates: every record carries all initial values right after create', async () => {
         const { system } = await setup()
         try {
-            const inputs = Array.from({ length: 20 }, (_, index) => ({ title: `order-${index}`, region: index % 2 ? 'east' : 'west' }))
+            const inputs = Array.from({ length: 20 }, (_, index) => ({ title: `order-${index}`, region: index % 2 ? 'east' : 'west', zone: 'a' }))
             const results = await Promise.all(inputs.map(async input => {
                 const created = await system.storage.create('IVPgOrder', input)
                 const stored = await system.storage.findOne('IVPgOrder', MatchExp.atom({ key: 'id', value: ['=', created.id] }), undefined, ['*'])
@@ -118,16 +127,16 @@ describeIfPostgres('property initial values on create (PostgreSQL)', () => {
     })
 
     test('a failure while computing the merged initial values rolls back the whole create', async () => {
-        const { system, failures } = await setup()
+        const { system } = await setup()
         try {
-            await system.storage.create('IVPgOrder', { title: 'first', region: 'north' })
-            failures.stage = true
-            await expect(system.storage.create('IVPgOrder', { title: 'failed', region: 'north' })).rejects.toThrow()
-            failures.stage = false
+            await system.storage.create('IVPgOrder', { title: 'first', region: 'north', zone: 'a' })
+            const failure = await system.storage.create('IVPgOrder', { title: 'failed', region: 'north', zone: undefined }).then(() => undefined, error => error)
+            expect(failure).toBeInstanceOf(Error)
+            expect(failureMessages(failure)).toContain('zone')
 
             const failed = await system.storage.find('IVPgOrder', MatchExp.atom({ key: 'title', value: ['=', 'failed'] }), undefined, ['id'])
             expect(failed).toEqual([])
-            const next = await system.storage.create('IVPgOrder', { title: 'next', region: 'north' })
+            const next = await system.storage.create('IVPgOrder', { title: 'next', region: 'north', zone: 'a' })
             const stored = await system.storage.findOne('IVPgOrder', MatchExp.atom({ key: 'id', value: ['=', next.id] }), undefined, ['*'])
             // 失败 create 已分配的序号随事务回滚
             expect(stored).toMatchObject(expectedValues('next', 'north', 2))
@@ -141,12 +150,12 @@ describeIfPostgres('property initial values on create (PostgreSQL)', () => {
     test('a failure after the merged initial values were written rolls back the whole create', async () => {
         const { system } = await setup()
         try {
-            await system.storage.create('IVPgOrder', { title: 'first', region: 'south' })
-            await expect(system.storage.create('IVPgOrder', { title: 'fail-reference', region: 'south' })).rejects.toThrow()
+            await system.storage.create('IVPgOrder', { title: 'first', region: 'south', zone: 'a' })
+            await expect(system.storage.create('IVPgOrder', { title: 'fail-reference', region: 'south', zone: 'a' })).rejects.toThrow()
 
             const failed = await system.storage.find('IVPgOrder', MatchExp.atom({ key: 'title', value: ['=', 'fail-reference'] }), undefined, ['id'])
             expect(failed).toEqual([])
-            const next = await system.storage.create('IVPgOrder', { title: 'next', region: 'south' })
+            const next = await system.storage.create('IVPgOrder', { title: 'next', region: 'south', zone: 'a' })
             const stored = await system.storage.findOne('IVPgOrder', MatchExp.atom({ key: 'id', value: ['=', next.id] }), undefined, ['*'])
             expect(stored).toMatchObject(expectedValues('next', 'south', 2))
         } finally {
@@ -164,7 +173,7 @@ describeIfPostgres('property initial values on create (PostgreSQL)', () => {
                 }
             })
             const events: RecordMutationEvent[] = []
-            const created = await system.storage.create('IVPgOrder', { title: 'evented', region: 'west' }, events)
+            const created = await system.storage.create('IVPgOrder', { title: 'evented', region: 'west', zone: 'a' }, events)
 
             // priority 被 filtered entity 谓词引用，单独写入；它写入时其余初始值都已写入。
             expect(observed.map(event => [event.type, event.recordName])).toEqual([

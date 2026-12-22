@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { Controller, Custom, Entity, HARD_DELETION_PROPERTY_NAME, KlassByName, MatchExp, MonoSystem, Property, ScopedSequence, StateMachine, StateNode } from 'interaqt';
+import { Controller, Custom, Entity, HARD_DELETION_PROPERTY_NAME, KlassByName, MatchExp, MonoSystem, Property, Relation, ScopedSequence, StateMachine, StateNode } from 'interaqt';
 import type { PropertyDataContext } from 'interaqt';
 import type { RecordMutationEvent } from 'interaqt';
 import { PGLiteDB, PostgreSQLDB, SQLiteDB } from '@drivers';
@@ -32,11 +32,16 @@ function stateMachineProperty(name: string, stateName: string) {
     return Property.create({ name, type: 'string', computation: StateMachine.create({ states: [state], transfers: [], initialState: state }) })
 }
 
-async function setupController(createDatabase: () => SQLiteDB | PGLiteDB | PostgreSQLDB, entities: ReturnType<typeof Entity.create>[]) {
+function computedStateMachineProperty(name: string, computeValue: (this: Controller) => Promise<unknown>) {
+    const state = StateNode.create({ name: 'initial', computeValue })
+    return Property.create({ name, type: 'number', computation: StateMachine.create({ states: [state], transfers: [], initialState: state }) })
+}
+
+async function setupController(createDatabase: () => SQLiteDB | PGLiteDB | PostgreSQLDB, entities: ReturnType<typeof Entity.create>[], relations: ReturnType<typeof Relation.create>[] = []) {
     const db = createDatabase()
     const system = new MonoSystem(db)
     system.conceptClass = KlassByName
-    const controller = new Controller({ system, entities, relations: [], eventSources: [] })
+    const controller = new Controller({ system, entities, relations, eventSources: [] })
     await controller.setup(true)
     return { db, system, controller }
 }
@@ -213,6 +218,73 @@ describe.each(drivers)('property initial values on create (%s)', (_driverName, c
         expect(initialValueUpdates(statements, 'IVScopedItem')).toBe(4)
         const stored = await system.storage.find('IVScopedItem', MatchExp.atom({ key: 'id', value: ['in', [first.id, second.id]] }), undefined, ['id', 'stage', 'serial'])
         expect(stored.map(item => [item.stage, item.serial]).sort()).toEqual([['draft', 1], ['draft', 2]])
+        await system.destroy()
+    })
+
+    test('a StateMachine whose initial computeValue reads storage sees the values already written for other records of the same create', async () => {
+        const Child = Entity.create({
+            name: 'IVPositionChild',
+            properties: [
+                Property.create({ name: 'title', type: 'string' }),
+                computedStateMachineProperty('position', async function (this: Controller) {
+                    const rows = await this.system.storage.find('IVPositionChild', undefined, undefined, ['id', 'position'])
+                    return Math.max(0, ...rows.map(row => row.position ?? 0)) + 1
+                }),
+            ],
+        })
+        const Parent = Entity.create({ name: 'IVPositionParent', properties: [Property.create({ name: 'title', type: 'string' })] })
+        const Children = Relation.create({ source: Parent, sourceProperty: 'children', target: Child, targetProperty: 'parent', type: '1:n' })
+        const { system } = await setupController(createDatabase, [Parent, Child], [Children])
+
+        await system.storage.create('IVPositionParent', { title: 'p', children: [{ title: 'a' }, { title: 'b' }, { title: 'c' }] })
+        const rows = await system.storage.find('IVPositionChild', undefined, undefined, ['position'])
+        expect(rows.map(row => row.position).sort()).toEqual([1, 2, 3])
+        await system.destroy()
+    })
+
+    test('a StateMachine whose initial computeValue reads storage sees the preceding initial values of its own record', async () => {
+        const Ticket = Entity.create({
+            name: 'IVSiblingTicket',
+            properties: [
+                Property.create({ name: 'title', type: 'string' }),
+                stateMachineProperty('stage', 'draft'),
+                computedStateMachineProperty('draftCount', async function (this: Controller) {
+                    return (await this.system.storage.find('IVSiblingTicket', MatchExp.atom({ key: 'stage', value: ['=', 'draft'] }), undefined, ['id'])).length
+                }),
+            ],
+        })
+        const { system } = await setupController(createDatabase, [Ticket])
+        const created = await system.storage.create('IVSiblingTicket', { title: 't' })
+        const stored = await system.storage.findOne('IVSiblingTicket', MatchExp.atom({ key: 'id', value: ['=', created.id] }), undefined, ['*'])
+        expect(stored).toMatchObject({ stage: 'draft', draftCount: 1 })
+        await system.destroy()
+    })
+
+    test('initial values declared on a filtered entity respect a filter-referenced computed property of its base', async () => {
+        const Base = Entity.create({
+            name: 'IVBaseTask',
+            properties: [
+                Property.create({ name: 'stage', type: 'string' }),
+                Property.create({ name: 'priority', type: 'string' }),
+                Property.create({ name: 'label', type: 'string', computed: (record: { stage?: string }) => `L:${record.stage ?? 'none'}` }),
+            ],
+        })
+        const Unstaged = Entity.create({
+            name: 'IVUnstagedTask',
+            baseEntity: Base,
+            matchExpression: MatchExp.atom({ key: 'label', value: ['=', 'L:none'] }),
+            properties: [stateMachineProperty('stage', 'draft'), stateMachineProperty('priority', 'normal')],
+        })
+        const { system } = await setupController(createDatabase, [Base, Unstaged])
+        const membership: Array<[string, unknown]> = []
+        system.storage.listen(async (mutationEvents) => {
+            for (const event of mutationEvents) {
+                if (event.recordName === 'IVUnstagedTask' && event.type === 'delete') membership.push([event.type, event.record?.priority ?? null])
+            }
+        })
+        await system.storage.create('IVBaseTask', {})
+        // stage 写入使记录离开视图，此时 priority 尚未写入。
+        expect(membership).toEqual([['delete', null]])
         await system.destroy()
     })
 
