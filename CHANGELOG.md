@@ -1,5 +1,18 @@
 # Changelog
 
+## [4.16.0](https://github.com/InteraqtDev/interaqt/compare/v4.15.0...v4.16.0) (2026-12-22)
+
+### Bug Fixes
+
+* **runtime:** keep initial values that may read storage on their own write (review B-1, N-5) ([de07f58](https://github.com/InteraqtDev/interaqt/commit/de07f582109d496787e5ce99a15a4564e3d0fc46))
+* **runtime:** keep separate initial value writes for records with computed properties ([2a42a3f](https://github.com/InteraqtDev/interaqt/commit/2a42a3f9ca6b8e996838c2d3e77433d786b49856))
+* **runtime:** reject a truthy hard-deletion value in merged initial values (review N-2) ([cde3b97](https://github.com/InteraqtDev/interaqt/commit/cde3b978dbee9207c4ac3abffc6c8e24de83dcfc))
+* **runtime:** write pending initial values before an initial computeValue accesses the database (review B-1, B-2) ([c436c41](https://github.com/InteraqtDev/interaqt/commit/c436c4189c5448bd0c47ec3362451170a6b35457))
+
+### Performance Improvements
+
+* **runtime:** apply independent initial values of a created record in one write ([2c1338b](https://github.com/InteraqtDev/interaqt/commit/2c1338be41016b5bf786c527f537a9c01c34c162))
+
 ## [Unreleased]
 
 Minor release: one new, optional field on property computation handles. Models need no change, and stored values and events are the
