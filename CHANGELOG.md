@@ -9,9 +9,9 @@ same as in 4.15.0.
 
 * **runtime:** the initial values that the property computations of a created record contribute independently of each other are
   written in one internal update instead of one read and one update per property. This covers aggregations, RealTime,
-  ScopedSequence whose scope reads no computed property, and StateMachine whose initial state has no `computeValue`. An initial
-  state with a `computeValue` keeps its own write, because `computeValue` can read storage. So do Custom, hard-deletion properties
-  and the properties a filtered entity or relation depends on.
+  StateMachine, and ScopedSequence whose scope reads no computed property. An initial `computeValue` that accesses the database
+  still sees every initial value computed before it: those are written first. Custom, hard-deletion properties and the properties a
+  filtered entity or relation depends on keep their own write.
 
 ### Features
 
