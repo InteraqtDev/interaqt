@@ -79,15 +79,14 @@ describe.each(drivers)('property initial values on create (%s)', (_driverName, c
             properties: [
                 Property.create({ name: 'title', type: 'string' }),
                 stateMachineProperty('stage', 'draft'),
-                Property.create({ name: 'stageLabel', type: 'string', computed: (record: { stage?: string }) => `stage:${record.stage ?? 'none'}` }),
                 Property.create({
                     name: 'summary',
                     type: 'string',
                     computation: Custom.create({
                         name: 'IVReadSummary',
-                        getInitialValue: (record: { title: string, stage?: string, stageLabel?: string }) => {
-                            seen.push({ stage: record.stage, stageLabel: record.stageLabel })
-                            return `${record.title}/${record.stage}/${record.stageLabel}`
+                        getInitialValue: (record: { title: string, stage?: string }) => {
+                            seen.push({ stage: record.stage })
+                            return `${record.title}/${record.stage}`
                         },
                     }),
                 }),
@@ -102,9 +101,9 @@ describe.each(drivers)('property initial values on create (%s)', (_driverName, c
         const created = await system.storage.create('IVReadTicket', { title: 't' }, events)
         // [stage] → [summary]（读记录，单独写）→ [priority, visibility]
         expect(initialValueUpdates(statements, 'IVReadTicket')).toBe(3)
-        expect(seen).toEqual([{ stage: 'draft', stageLabel: 'stage:draft' }])
+        expect(seen).toEqual([{ stage: 'draft' }])
 
-        const expected = { title: 't', stage: 'draft', stageLabel: 'stage:draft', summary: 't/draft/stage:draft', priority: 'normal', visibility: 'private' }
+        const expected = { title: 't', stage: 'draft', summary: 't/draft', priority: 'normal', visibility: 'private' }
         const stored = await system.storage.findOne('IVReadTicket', MatchExp.atom({ key: 'id', value: ['=', created.id] }), undefined, ['*'])
         expect(stored).toMatchObject(expected)
         expect(events.map(event => [event.type, event.recordName])).toEqual([['create', 'IVReadTicket']])
@@ -192,6 +191,31 @@ describe.each(drivers)('property initial values on create (%s)', (_driverName, c
         expect(observed[1].record).toMatchObject({ id: created.id, stage: 'draft', label: 'L:draft', priority: 'normal' })
         // stage 的写入改变谓词引用的 computed label：stage、priority 各自写入
         expect(initialValueUpdates(statements, 'IVComputedFilterTask')).toBe(2)
+        await system.destroy()
+    })
+
+    test.each([['label', 'heading'], ['heading', 'label']])('a computed property that reads another computed property settles as with separate writes (%s before %s)', async (...order) => {
+        const chain = {
+            label: Property.create({ name: 'label', type: 'string', computed: (record: { stage?: string }) => `L:${record.stage ?? 'none'}` }),
+            heading: Property.create({ name: 'heading', type: 'string', computed: (record: { title: string, label?: string }) => `${record.title}/${record.label ?? 'none'}` }),
+        }
+        const recordName = `IVComputedChain${order[0]}`
+        const Ticket = Entity.create({
+            name: recordName,
+            properties: [
+                Property.create({ name: 'title', type: 'string' }),
+                stateMachineProperty('stage', 'draft'),
+                ...order.map(name => chain[name as keyof typeof chain]),
+                stateMachineProperty('priority', 'normal'),
+            ],
+        })
+        const { system } = await setupController(createDatabase, [Ticket])
+        const events: RecordMutationEvent[] = []
+        const created = await system.storage.create(recordName, { title: 't' }, events)
+        const expected = { stage: 'draft', label: 'L:draft', heading: 't/L:draft', priority: 'normal' }
+        const stored = await system.storage.findOne(recordName, MatchExp.atom({ key: 'id', value: ['=', created.id] }), undefined, ['*'])
+        expect(stored).toMatchObject(expected)
+        expect(events[0].record).toMatchObject(expected)
         await system.destroy()
     })
 

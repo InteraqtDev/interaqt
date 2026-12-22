@@ -3,7 +3,7 @@
  *
  * 声明 initialValueIndependent 的初始值按记录合并为一次写入，其余仍逐个写入（见
  * Scheduler.buildPropertyInitialValueListener）。这里在真实事务与并发下验证：
- *  - 并发 create 下各记录的初始值（含外部序号、computed 派生值、读记录的 Custom 初始值）正确；
+ *  - 并发 create 下各记录的初始值（含外部序号、读记录的 Custom 初始值）正确；
  *  - 初始化中途失败（合并组内、或合并组写入之后）整个 create 回滚，序号不留空洞；
  *  - 事件的数量、内容、顺序与逐个写入时一致；
  *  - create 返回后立即读取能看到全部初始值。
@@ -50,15 +50,14 @@ function createModel() {
                     scope: [{ name: 'zone', type: 'string', path: 'zone' }],
                 }),
             }),
-            Property.create({ name: 'stageLabel', type: 'string', computed: (record: { stage?: string }) => `stage:${record.stage ?? 'none'}` }),
             Property.create({
                 name: 'reference',
                 type: 'string',
                 computation: Custom.create({
                     name: 'IVPgOrderReference',
-                    getInitialValue: (record: { title: string, region: string, serial?: number, stageLabel?: string }) => {
+                    getInitialValue: (record: { title: string, region: string, serial?: number, stage?: string }) => {
                         if (record.title === 'fail-reference') throw new Error('reference initial value failed')
-                        return `${record.region}-${record.serial}-${record.stageLabel}`
+                        return `${record.region}-${record.serial}-${record.stage}`
                     },
                 }),
             }),
@@ -90,8 +89,7 @@ const expectedValues = (title: string, region: string, serial: number) => ({
     region,
     serial,
     stage: 'new',
-    stageLabel: 'stage:new',
-    reference: `${region}-${serial}-stage:new`,
+    reference: `${region}-${serial}-new`,
     priority: 'normal',
     lineCount: 0,
 })

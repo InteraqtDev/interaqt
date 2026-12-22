@@ -135,7 +135,7 @@ property computation 的 `getInitialValue(record)` 在宿主记录创建后求�
 
 默认按 computation 的注册顺序逐个写入：每个初始值各一次读加一次 UPDATE，后面的 `getInitialValue` 能从 `record` 读到前面初始值的写入结果（含随之重算的 `computed` 属性）。
 
-handle 声明 `initialValueIndependent = true` 后，与前后相邻的同类初始值合并为一次写入（先依次求值，再每条记录写一次）。声明的条件是：`getInitialValue` 不读传入记录上其他属性的值（只读本属性在创建载荷里的值，或完全不读记录）。
+handle 声明 `initialValueIndependent = true` 后，与前后相邻的同类初始值合并为一次写入（先依次求值，再每条记录写一次）。宿主有 `computed` 属性时不合并。声明的条件是：`getInitialValue` 不读传入记录上其他属性的值（只读本属性在创建载荷里的值，或完全不读记录）。
 
 `getInitialValue` 可以访问数据库。求值期间第一次访问数据库之前，框架先写入在它之前求出的初始值，所以查询结果与逐个写入时相同，代价是这一组多一次写入（见 `pendingInitialValueWrites.ts`）。
 

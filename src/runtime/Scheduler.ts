@@ -369,8 +369,9 @@ export class Scheduler {
      *  - handle 声明 initialValueIndependent（getInitialValue 不读传入记录的其他属性），
      *    组内先求值后写入与逐个「求值、写入」得到相同的值；
      *  - 不是硬删除属性（初始值可能删除记录）；
-     *  - 不出现在任何 filtered entity / relation 的谓词里，宿主（含其基础记录）也没有出现在谓词里的 computed 属性：
-     *    这样合并写入不产生成员资格事件，与逐个写入时产生的派生事件（数量、内容、顺序）一致。
+     *  - 不出现在任何 filtered entity / relation 的谓词里：这样合并写入不产生成员资格事件，与逐个写入时
+     *    产生的派生事件（数量、内容、顺序）一致；
+     *  - 宿主（含其基础记录）没有 computed 属性：computed 的值取决于写入次数（见 hasComputedProperty）。
      *
      * 初始值写入属于创建语义，走内部写路径（Controller.applyInitialValues），结果并入 create
      * 事件的 record，不产生业务 update 事件。
@@ -446,12 +447,18 @@ export class Scheduler {
         if (!computation.initialValueIndependent) return false
         if (propertyDataContext.id.name === HARD_DELETION_PROPERTY_NAME) return false
         if (filterPredicateNames.has(propertyDataContext.id.name)) return false
-        // filtered entity / relation 上声明的属性写的是基础记录，基础记录的 computed 属性同样会随之重算。
-        type FilteredHost = { properties?: PropertyInstance[], baseEntity?: FilteredHost, baseRelation?: FilteredHost }
-        for (let host = propertyDataContext.host as FilteredHost | undefined; host; host = host.baseEntity ?? host.baseRelation) {
-            if (host.properties?.some(property => property.computed && filterPredicateNames.has(property.name))) return false
-        }
-        return true
+        return !this.hasComputedProperty(propertyDataContext.host.name!)
+    }
+    /**
+     * 记录所在的基础记录是否有 computed 属性（filtered entity / relation 与基础记录共用同一行）。
+     * storage 每次写入都用写入前的行重算全部 computed，写入次数因此会影响它们的值：一个 computed 读另一个
+     * computed 时，每次写入只推进一层。
+     */
+    private hasComputedProperty(recordName: string) {
+        const records = this.controller.system.storage.schema.records
+        const record = records.find(item => item.recordName === recordName)!
+        const base = records.find(item => item.recordName === (record.resolvedBaseRecordName ?? recordName))!
+        return base.attributeDetails!.some(attribute => attribute.computed)
     }
     /**
      * 所有 filtered entity / relation 谓词里出现过的路径段名（含 exist 子查询）。
