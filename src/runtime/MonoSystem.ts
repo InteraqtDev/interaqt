@@ -31,6 +31,7 @@ import { createHash } from "node:crypto";
 import { RequireSerializableRetry, RetryableWriteConflict, TransactionCapability, TransactionCapabilityError, TransactionIsolation, TransactionOptions } from "./transaction.js";
 import { runInRetryableTransaction } from "./frameworkTransaction.js";
 import { getCurrentEffects, addToCurrentEffects } from "./asyncEffectsContext.js";
+import { guardDatabaseAccess } from "./pendingInitialValueWrites.js";
 import { Property, EntityInstance, RelationInstance, Entity, Relation, RefContainer, type ConstraintPredicateOperator } from "@core";
 import {
     ConstraintSchemaItem,
@@ -132,6 +133,7 @@ class MonoStorage implements Storage{
     private dictDefaults: Map<string, unknown> = new Map()
     
     constructor(public db: Database) {
+        guardDatabaseAccess(db)
         // Initialize dict property with get/set methods
         this.dict = {
             get: async (key: string) => {

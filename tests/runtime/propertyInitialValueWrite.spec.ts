@@ -32,7 +32,8 @@ function stateMachineProperty(name: string, stateName: string) {
     return Property.create({ name, type: 'string', computation: StateMachine.create({ states: [state], transfers: [], initialState: state }) })
 }
 
-function computedStateMachineProperty(name: string, computeValue: (this: Controller) => Promise<unknown>) {
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function computedStateMachineProperty(name: string, computeValue: (this: any, lastValue: unknown) => unknown) {
     const state = StateNode.create({ name: 'initial', computeValue })
     return Property.create({ name, type: 'number', computation: StateMachine.create({ states: [state], transfers: [], initialState: state }) })
 }
@@ -257,6 +258,79 @@ describe.each(drivers)('property initial values on create (%s)', (_driverName, c
         const created = await system.storage.create('IVSiblingTicket', { title: 't' })
         const stored = await system.storage.findOne('IVSiblingTicket', MatchExp.atom({ key: 'id', value: ['=', created.id] }), undefined, ['*'])
         expect(stored).toMatchObject({ stage: 'draft', draftCount: 1 })
+        await system.destroy()
+    })
+
+    test('initial computeValue functions that do not access the database share one write', async () => {
+        const Ticket = Entity.create({
+            name: 'IVPureTicket',
+            properties: [
+                Property.create({ name: 'title', type: 'string' }),
+                computedStateMachineProperty('a', async lastValue => lastValue ?? 1),
+                computedStateMachineProperty('b', () => 2),
+                computedStateMachineProperty('c', async lastValue => lastValue ?? 3),
+            ],
+        })
+        const { db, system } = await setupController(createDatabase, [Ticket])
+        const statements = recordDatabaseStatements(db)
+        const created = await system.storage.create('IVPureTicket', { title: 't', c: 30 })
+        expect(initialValueUpdates(statements, 'IVPureTicket')).toBe(1)
+        const stored = await system.storage.findOne('IVPureTicket', MatchExp.atom({ key: 'id', value: ['=', created.id] }), undefined, ['*'])
+        expect(stored).toMatchObject({ a: 1, b: 2, c: 30 })
+        await system.destroy()
+    })
+
+    test('a database access during evaluation writes the preceding values once, before every parallel or raw read', async () => {
+        const seen: unknown[] = []
+        const Ticket = Entity.create({
+            name: 'IVParallelTicket',
+            properties: [
+                Property.create({ name: 'title', type: 'string' }),
+                stateMachineProperty('stage', 'draft'),
+                stateMachineProperty('visibility', 'private'),
+                computedStateMachineProperty('siblings', async function () {
+                    const byStage = () => this.system.storage.find('IVParallelTicket', MatchExp.atom({ key: 'stage', value: ['=', 'draft'] }), undefined, ['id', 'visibility'])
+                    const [first, second] = await Promise.all([byStage(), byStage()])
+                    seen.push(first[0]?.visibility, second[0]?.visibility)
+                    const table = this.system.storage.map.records.IVParallelTicket.table
+                    const raw = await this.system.storage.db.query(`SELECT * FROM "${table}"`, [], 'raw read')
+                    seen.push(Object.values(raw[0]).includes('draft'))
+                    return first.length + second.length
+                }),
+                stateMachineProperty('priority', 'normal'),
+            ],
+        })
+        const { db, system } = await setupController(createDatabase, [Ticket])
+        const statements = recordDatabaseStatements(db)
+        const created = await system.storage.create('IVParallelTicket', { title: 't' })
+        // [stage, visibility] 在查询前写入，[siblings, priority] 在求值全部结束后写入
+        expect(initialValueUpdates(statements, 'IVParallelTicket')).toBe(2)
+        expect(seen).toEqual(['private', 'private', true])
+        const stored = await system.storage.findOne('IVParallelTicket', MatchExp.atom({ key: 'id', value: ['=', created.id] }), undefined, ['*'])
+        expect(stored).toMatchObject({ stage: 'draft', visibility: 'private', siblings: 2, priority: 'normal' })
+        await system.destroy()
+    })
+
+    test('a computeValue cannot swallow the failure of an initial value write it triggered', async () => {
+        const Ticket = Entity.create({
+            name: 'IVSwallowTicket',
+            properties: [
+                Property.create({ name: 'title', type: 'string' }),
+                stateMachineProperty('stage', 'draft'),
+                computedStateMachineProperty('count', async function () {
+                    try {
+                        return (await this.system.storage.find('IVSwallowTicket', undefined, undefined, ['id'])).length
+                    } catch {
+                        return 0
+                    }
+                }),
+            ],
+        })
+        const { system, controller } = await setupController(createDatabase, [Ticket])
+        controller.applyInitialValues = async () => { throw new Error('initial value write failed') }
+        const failure = await system.storage.create('IVSwallowTicket', { title: 't' }).then(() => undefined, error => error)
+        expect(String(failure?.message) + String(failure?.causedBy?.message)).toContain('initial value write failed')
+        expect(await system.storage.find('IVSwallowTicket', undefined, undefined, ['id'])).toEqual([])
         await system.destroy()
     })
 

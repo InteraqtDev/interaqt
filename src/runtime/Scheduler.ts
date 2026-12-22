@@ -25,6 +25,7 @@ import {
 import { createScopedSequenceSignatures, scopedSequenceComputationId } from "./scopedSequenceManifest.js";
 import { mergedMutationEventView } from "./computations/TransitionFinder.js";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { evaluateWithPendingWrites } from "./pendingInitialValueWrites.js";
 
 export { EtityMutationEvent };
 
@@ -365,7 +366,7 @@ export class Scheduler {
      * 组与组之间保持原顺序，不可合并的初始值因此仍能看到它之前的全部初始值写入结果。
      *
      * 可合并的条件（见 canMergeInitialValue）：
-     *  - handle 声明 initialValueIndependent（不读宿主记录的其他属性、不读宿主行），
+     *  - handle 声明 initialValueIndependent（getInitialValue 不读传入记录的其他属性），
      *    组内先求值后写入与逐个「求值、写入」得到相同的值；
      *  - 不是硬删除属性（初始值可能删除记录）；
      *  - 不出现在任何 filtered entity / relation 的谓词里，宿主（含其基础记录）也没有出现在谓词里的 computed 属性：
@@ -402,12 +403,20 @@ export class Scheduler {
             for (const group of groups) {
                 if (group.merged) {
                     // 先按原顺序（computation 优先、事件其次）求值，再按记录各写一次。
+                    //  求值中要访问数据库的，先写入在它之前求出的值，读到的内容与逐个写入时相同。
                     const valuesByRecord = new Map<Record<string, unknown>, Array<[PropertyDataContext, unknown]>>()
+                    const writePending = async () => {
+                        const pending = [...valuesByRecord]
+                        valuesByRecord.clear()
+                        for (const [record, entries] of pending) {
+                            await this.controller.applyInitialValues(entries, record)
+                        }
+                    }
                     for (const computation of group.computations) {
                         const propertyDataContext = computation.dataContext as PropertyDataContext
                         for (const mutationEvent of mutationEvents) {
                             if (mutationEvent.type === 'create' && mutationEvent.recordName === propertyDataContext.host.name) {
-                                const initialValue = await computation.getInitialValue!(mutationEvent.record)
+                                const initialValue = await evaluateWithPendingWrites(() => computation.getInitialValue!(mutationEvent.record), writePending)
                                 if (initialValue !== undefined) {
                                     const entries = valuesByRecord.get(mutationEvent.record!) ?? []
                                     entries.push([propertyDataContext, initialValue])
@@ -416,9 +425,7 @@ export class Scheduler {
                             }
                         }
                     }
-                    for (const [record, entries] of valuesByRecord) {
-                        await this.controller.applyInitialValues(entries, record)
-                    }
+                    await writePending()
                 } else {
                     const computation = group.computations[0]
                     const propertyDataContext = computation.dataContext as PropertyDataContext

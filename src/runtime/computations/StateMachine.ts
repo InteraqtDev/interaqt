@@ -186,13 +186,12 @@ export class PropertyStateMachineHandle implements EventBasedComputation {
     initialState: StateNodeInstance
     dataContext: PropertyDataContext
     useMutationEvent: boolean = true
-    // 初始状态没有 computeValue 时，初始值就是状态名；computeValue 以 Controller 为 this，
-    //  可以经 storage 读到同一条或同批创建的其他记录，不能与其他初始值合并写入。
-    initialValueIndependent: boolean
+    // 初始值只由初始状态和本属性在创建载荷里的值决定（computeValue 拿不到宿主记录）。
+    //  computeValue 经 storage 查询时，框架会先写入在它之前求出的初始值。
+    initialValueIndependent = true
     constructor(public controller: Controller, public args: StateMachineInstance, dataContext: DataContext) {
         this.transitionFinder = new TransitionFinder(this.args)
         this.initialState = this.args.initialState
-        this.initialValueIndependent = !this.initialState.computeValue
         this.dataContext = dataContext as PropertyDataContext
         validateTriggerKeys(controller, args, `of property "${this.dataContext.host.name}.${this.dataContext.id.name}"`)
         // 从所有 transfer 中构建 eventDeps

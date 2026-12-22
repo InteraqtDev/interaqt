@@ -135,12 +135,11 @@ property computation 的 `getInitialValue(record)` 在宿主记录创建后求�
 
 默认按 computation 的注册顺序逐个写入：每个初始值各一次读加一次 UPDATE，后面的 `getInitialValue` 能从 `record` 读到前面初始值的写入结果（含随之重算的 `computed` 属性）。
 
-handle 声明 `initialValueIndependent = true` 后，与前后相邻的同类初始值合并为一次写入（先依次求值，再每条记录写一次）。只有同时满足下面两条才能声明：
+handle 声明 `initialValueIndependent = true` 后，与前后相邻的同类初始值合并为一次写入（先依次求值，再每条记录写一次）。声明的条件是：`getInitialValue` 不读传入记录上其他属性的值（只读本属性在创建载荷里的值，或完全不读记录）。
 
-- `getInitialValue` 不读宿主记录上其他属性的值（只读本属性在创建载荷里的值，或完全不读记录）；
-- 不读宿主行本身，也不读同批创建的其他记录（不通过 storage 查询它们）：同一组初始值对本次创建的全部记录求值之后才写入。
+`getInitialValue` 可以访问数据库。求值期间第一次访问数据库之前，框架先写入在它之前求出的初始值，所以查询结果与逐个写入时相同，代价是这一组多一次写入（见 `pendingInitialValueWrites.ts`）。
 
-常量初始值（聚合的空集合结果、RealTime）和初始状态没有 `computeValue` 的 StateMachine 属于此类；初始状态带 `computeValue` 的 StateMachine 可以经 `this.system.storage` 读库，仍逐个写入；`ScopedSequence` 按 scope 决定：scope 路径指向带 computation 或 `computed` 的属性时不声明，否则声明；`Custom` 和读取任意记录字段的 handle 不要声明。即使声明了，被 filtered entity / relation 谓词引用的属性（或宿主及其基础记录有被谓词引用的 `computed` 属性）、硬删除属性仍逐个写入，以保持成员资格事件和删除语义不变（见 `Scheduler.buildPropertyInitialValueListener`）。
+聚合的空集合初始值、RealTime、StateMachine 属于此类（StateMachine 的 `computeValue` 拿不到宿主记录，只能经 `this.system.storage` 查询）；`ScopedSequence` 按 scope 决定：scope 路径指向带 computation 或 `computed` 的属性时不声明，否则声明；`Custom` 和读取任意记录字段的 handle 不要声明。即使声明了，被 filtered entity / relation 谓词引用的属性（或宿主及其基础记录有被谓词引用的 `computed` 属性）、硬删除属性仍逐个写入，以保持成员资格事件和删除语义不变（见 `Scheduler.buildPropertyInitialValueListener`）。
 
 ## 实现示例
 

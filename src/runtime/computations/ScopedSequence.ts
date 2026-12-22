@@ -2,6 +2,7 @@ import { ScopedSequence, type ScopedSequenceInstance } from "@core";
 import { Controller } from "../Controller.js";
 import { DataBasedComputation, DataDep, PropertyDataContext } from "./Computation.js";
 import { resolveScopedSequenceScope } from "../scopedSequenceScope.js";
+import { withoutPendingWrites } from "../pendingInitialValueWrites.js";
 import { matchesScopedSequenceRecord, scopedSequenceMatchTopLevelKeys } from "../scopedSequenceMatch.js";
 
 export class PropertyScopedSequenceHandle implements DataBasedComputation {
@@ -65,12 +66,14 @@ export class PropertyScopedSequenceHandle implements DataBasedComputation {
             }
             return existingValue
         }
-        return this.controller.system.storage.atomic.nextSequenceValue({
+        const scope = resolveScopedSequenceScope(this.args.scope, initialRecord)
+        // 只访问计数表，不读任何记录，不需要先写入同一条记录的其他初始值。
+        return withoutPendingWrites(() => this.controller.system.storage.atomic.nextSequenceValue({
             sequenceName: this.args.name,
-            scope: resolveScopedSequenceScope(this.args.scope, initialRecord),
+            scope,
             initialValue: this.args.initialValue ?? 0,
             step: this.args.step ?? 1,
-        })
+        }))
     }
 
 }
