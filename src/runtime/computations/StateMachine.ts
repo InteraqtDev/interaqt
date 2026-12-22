@@ -186,6 +186,9 @@ export class PropertyStateMachineHandle implements EventBasedComputation {
     initialState: StateNodeInstance
     dataContext: PropertyDataContext
     useMutationEvent: boolean = true
+    // 初始值只由初始状态和本属性在创建载荷里的值决定（computeValue 拿不到宿主记录）。
+    //  computeValue 经 storage 查询时，框架会先写入在它之前求出的初始值。
+    initialValueIndependent = true
     constructor(public controller: Controller, public args: StateMachineInstance, dataContext: DataContext) {
         this.transitionFinder = new TransitionFinder(this.args)
         this.initialState = this.args.initialState

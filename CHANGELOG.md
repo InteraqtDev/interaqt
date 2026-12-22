@@ -1,5 +1,24 @@
 # Changelog
 
+## [Unreleased]
+
+Minor release: one new, optional field on property computation handles. Models need no change, and stored values and events are the
+same as in 4.15.0.
+
+### Performance
+
+* **runtime:** the initial values that the property computations of a created record contribute independently of each other are
+  written in one internal update instead of one read and one update per property. This covers aggregations, RealTime,
+  StateMachine, and ScopedSequence whose scope reads no computed property. An initial `computeValue` that accesses the database
+  still sees every initial value computed before it: those are written first. Custom, hard-deletion properties, the
+  properties a filtered entity or relation depends on, and every property of a record that has `computed` properties keep their own
+  write.
+
+### Features
+
+* **runtime:** a custom property computation handle can declare `initialValueIndependent` to take part in the merged write. A handle
+  that does not declare it behaves as before.
+
 ## [4.15.0](https://github.com/InteraqtDev/interaqt/compare/v4.14.2...v4.15.0) (2026-12-11)
 
 ### Features
