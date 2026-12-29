@@ -1,5 +1,12 @@
 # Changelog
 
+## [4.16.1](https://github.com/InteraqtDev/interaqt/compare/v4.16.0...v4.16.1) (2026-12-29)
+
+### Bug Fixes
+
+* **runtime:** lock each related row by its own id column in lockRecord ([4e7ce63](https://github.com/InteraqtDev/interaqt/commit/4e7ce63406603044fc464b6b973e5b496f054ba0))
+* **runtime:** take atomic row locks in id order whatever the query plan ([0e0fa67](https://github.com/InteraqtDev/interaqt/commit/0e0fa67c5710102ac04409cf6511c556ab0b73fa))
+
 ## [4.16.0](https://github.com/InteraqtDev/interaqt/compare/v4.15.0...v4.16.0) (2026-12-22)
 
 ### Bug Fixes
