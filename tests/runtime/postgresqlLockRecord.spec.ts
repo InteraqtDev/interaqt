@@ -12,6 +12,8 @@
 import { describe, expect, test } from 'vitest';
 import { Controller, Entity, KlassByName, MatchExp, MonoSystem, Property, Relation } from 'interaqt';
 import { PostgreSQLDB } from '@drivers';
+import pg from 'pg';
+const { Client } = pg;
 
 const describeIfPostgres = process.env.INTERAQT_POSTGRES_DATABASE ? describe : describe.skip;
 // 独占库名：postgres spec 并行执行且 setup(true) 会 DROP DATABASE WITH (FORCE)。
@@ -140,4 +142,51 @@ describeIfPostgres('r24 lockRecord graph lock (PostgreSQL)', () => {
             await system.destroy();
         }
     }, 60000);
+
+    test('related rows of two record types stored in one table are each locked by their own id', async () => {
+        const Holder = Entity.create({ name: 'LockHolder', properties: [Property.create({ name: 'name', type: 'string' })] });
+        const Account = Entity.create({ name: 'LockAccount', properties: [Property.create({ name: 'name', type: 'string' })] });
+        const Detail = Entity.create({ name: 'LockDetail', properties: [Property.create({ name: 'note', type: 'string' })] });
+        const relations = [
+            // Reliance puts LockAccount and LockDetail in one table.
+            Relation.create({ source: Account, sourceProperty: 'detail', target: Detail, targetProperty: 'account', type: '1:1', isTargetReliance: true }),
+            Relation.create({ source: Holder, sourceProperty: 'accounts', target: Account, targetProperty: 'accountHolders', type: 'n:n' }),
+            Relation.create({ source: Holder, sourceProperty: 'details', target: Detail, targetProperty: 'detailHolders', type: 'n:n' }),
+        ];
+        const db = new PostgreSQLDB(database, dbOptions);
+        const system = new MonoSystem(db);
+        system.conceptClass = KlassByName;
+        try {
+            await new Controller({ system, entities: [Holder, Account, Detail], relations }).setup(true);
+            const { storage } = system;
+            const table = (name: string) => (storage as any).resolveRecordTable(name) as { tableName: string, idField: string };
+            expect(table('LockAccount').tableName).toBe(table('LockDetail').tableName);
+
+            const accounts: { id: string }[] = [];
+            for (let index = 0; index < 3; index++) accounts.push(await storage.create('LockAccount', { name: `a${index}` }) as { id: string });
+            const withDetail = await storage.create('LockAccount', { name: 'other', detail: { note: 'other' } }) as { id: string };
+            const detail = await storage.findOne('LockDetail', undefined, undefined, ['id']);
+            const locked = accounts[2];
+            expect(String(detail.id)).not.toBe(String(locked.id));
+            const holder = await storage.create('LockHolder', { name: 'h', accounts: [{ id: locked.id }], details: [{ id: detail.id }] });
+
+            await storage.runInTransaction({ name: 'lock-combined' }, async () => {
+                await storage.atomic.lockRecord('LockHolder', holder.id, ['id', ['accounts', { attributeQuery: ['id'] }], ['details', { attributeQuery: ['id'] }]]);
+                const probe = new Client({ ...dbOptions, database });
+                await probe.connect();
+                try {
+                    const { tableName, idField } = table('LockAccount');
+                    await probe.query('BEGIN');
+                    const free = (await probe.query(`SELECT "${idField}" AS id FROM "${tableName}" FOR UPDATE SKIP LOCKED`)).rows.map(row => String(row.id));
+                    await probe.query('ROLLBACK');
+                    // The listed account, and the account whose table row also holds the listed detail.
+                    expect([...accounts, withDetail].map(row => String(row.id)).filter(id => !free.includes(id))).toEqual([String(locked.id), String(withDetail.id)]);
+                } finally {
+                    await probe.end();
+                }
+            });
+        } finally {
+            await system.destroy?.();
+        }
+    });
 });
