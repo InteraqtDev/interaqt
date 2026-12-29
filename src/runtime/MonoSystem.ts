@@ -2104,10 +2104,9 @@ RETURNING "lastValue" AS value`,
                             attributeQuery
                         )
                     }
-                    // 按 id 排序保证并发事务以一致顺序取行锁，避免互相持有对方等待的行导致死锁。
-                    // CAUTION IN 列表的参数顺序决定不了加锁顺序：行锁按扫描返回行的顺序取，扫描顺序随执行计划
-                    //  （顺序扫描按物理位置，索引扫描按 id）。必须由 ORDER BY 把顺序固定下来（LockRows 在 Sort
-                    //  或有序索引扫描之上）。id 不可变，不会出现「等锁期间排序键被改、返回顺序与 ORDER BY 不符」。
+                    // 并发事务必须以一致的顺序取行锁，否则会互相持有对方等待的行而死锁。这个顺序由 ORDER BY 保证：
+                    //  行锁按扫描返回行的顺序取，扫描顺序随执行计划（顺序扫描按物理位置，索引扫描按 id），与 IN
+                    //  列表的参数顺序无关。id 不可变，不会出现「等锁期间排序键被改、返回顺序与 ORDER BY 不符」。
                     const sortedNewIds = newIds.sort((a, b) => String(a) < String(b) ? -1 : String(a) > String(b) ? 1 : 0)
                     const p = this.getPlaceholder()
                     const placeholders = sortedNewIds.map(() => p()).join(',')
