@@ -4,9 +4,11 @@
 # 发版：在 main 上执行 `npm run release -- <minor|patch> --no-npm.publish`，它改版本号、写 CHANGELOG、
 #   打 tag 并推送；随后本流程停在 publish，等 npm-release 环境的批准人确认本次提交的测试全绿后批准。
 # 手动发版不受影响：release-it 先发 npm 再推送，版本已在 npm 上时本流程跳过发布。
+# 只发正式版本：预发布版本（如 5.0.0-beta.0）必须带 --tag，npm 会拒绝，请手动发布。
 #
-# CAUTION npm 只核对仓库、本文件名和环境名，不核对分支。「只许 main、须有人批准」由 npm-release 环境的
-#  保护规则保证，删掉规则或 environment 一行，有写权限的人就能从任意分支发版。
+# CAUTION npm 不核对分支。「只许 main、须有人批准」靠两处一起保证，缺一处，有写权限的人就能从任意分支发版：
+#  1. npm-release 环境的保护规则；
+#  2. npm 上的 Trusted Publisher 填了环境名 npm-release（没填就不核对环境）。
 name: Publish
 
 on:
