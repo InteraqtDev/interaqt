@@ -2056,20 +2056,22 @@ RETURNING "lastValue" AS value`,
                     const relatedRows = this.collectLoadedRelatedRows(recordName, record)
                         .filter(row => !locked.has(row.lockKey))
                     if (!relatedRows.length) return record
-                    const byTable = new Map<string, { idField: string, ids: unknown[] }>()
+                    // 合表时同一张物理表里有多种记录，各有自己的 id 列，所以按 (表, id 列) 分组。
+                    const byIdColumn = new Map<string, { tableName: string, idField: string, ids: unknown[] }>()
                     for (const row of relatedRows.sort((a, b) => a.lockKey < b.lockKey ? -1 : 1)) {
-                        let group = byTable.get(row.tableName)
-                        if (!group) byTable.set(row.tableName, group = { idField: row.idField, ids: [] })
+                        const groupKey = `${row.tableName}\0${row.idField}`
+                        let group = byIdColumn.get(groupKey)
+                        if (!group) byIdColumn.set(groupKey, group = { tableName: row.tableName, idField: row.idField, ids: [] })
                         group.ids.push(row.id)
                         locked.add(row.lockKey)
                     }
-                    for (const [relatedTable, group] of byTable) {
+                    for (const group of byIdColumn.values()) {
                         const lockP = this.getPlaceholder()
                         const placeholders = group.ids.map(() => lockP()).join(',')
                         await this.db.query(
-                            `SELECT "${group.idField}" AS id FROM "${relatedTable}" WHERE "${group.idField}" IN (${placeholders}) ORDER BY "${group.idField}" FOR UPDATE`,
+                            `SELECT "${group.idField}" AS id FROM "${group.tableName}" WHERE "${group.idField}" IN (${placeholders}) ORDER BY "${group.idField}" FOR UPDATE`,
                             group.ids,
-                            `atomic lockRecord ${recordName} related ${relatedTable} (round ${round + 1})`
+                            `atomic lockRecord ${recordName} related ${group.tableName} (round ${round + 1})`
                         )
                     }
                     // 加锁与上一次读取之间关联图可能已漂移：重读，直到快照里没有未锁的关联行。
