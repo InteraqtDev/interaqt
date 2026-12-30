@@ -32,6 +32,7 @@ interaqt  → src/
 - Commit message: `chore(release): v${version}`
 - Pre-release hook: runs `npm test && npm run build`
 - Publishes to npm, pushes tags to git (branch: `main`)
+- Publish from GitHub: `npm run release -- <minor|patch> --no-npm.publish` pushes the version and tag, then `.github/workflows/publish.yml` publishes after approval in the `npm-release` environment (stable versions only)
 
 ## Testing
 - Vitest: `npm test` (all), `npm run test:runtime`, `test:storage`, `test:core`

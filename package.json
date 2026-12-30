@@ -53,6 +53,10 @@
   ],
   "author": "sskyy<skyking_H@hotmail.com>",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/InteraqtDev/interaqt.git"
+  },
   "types": "./dist/index.d.ts",
   "typings": "./dist/index.d.ts",
   "exports": {

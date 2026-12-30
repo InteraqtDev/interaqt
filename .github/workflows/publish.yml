@@ -1,0 +1,70 @@
+# 发布 npm 包：main 上的 package.json 换了新版本号时，由 GitHub 构建并发布，不保存任何 npm 令牌
+#（npm Trusted Publishing，https://docs.npmjs.com/trusted-publishers）。
+#
+# 发版：在 main 上执行 `npm run release -- <minor|patch> --no-npm.publish`，它改版本号、写 CHANGELOG、
+#   打 tag 并推送；随后本流程停在 publish，等 npm-release 环境的批准人确认本次提交的测试全绿后批准。
+# 手动发版不受影响：release-it 先发 npm 再推送，版本已在 npm 上时本流程跳过发布。
+# 只发正式版本：预发布版本（如 5.0.0-beta.0）必须带 --tag，npm 会拒绝，请手动发布。
+#
+# CAUTION npm 不核对分支。「只许 main、须有人批准」靠两处一起保证，缺一处，有写权限的人就能从任意分支发版：
+#  1. npm-release 环境的保护规则；
+#  2. npm 上的 Trusted Publisher 填了环境名 npm-release（没填就不核对环境）。
+name: Publish
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - package.json
+
+permissions:
+  contents: read
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      unpublished: ${{ steps.version.outputs.unpublished }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          package-manager-cache: false
+      # 查询失败时 npm view 返回非零、流程直接失败，不会当成「未发布」。
+      - id: version
+        run: |
+          versions=$(npm view interaqt versions --json)
+          unpublished=$(VERSIONS="$versions" node -p '!JSON.parse(process.env.VERSIONS).includes(require("./package.json").version)')
+          echo "unpublished=$unpublished" | tee -a "$GITHUB_OUTPUT"
+      - if: steps.version.outputs.unpublished == 'true'
+        run: npm ci && npm run build && npm pack
+      - if: steps.version.outputs.unpublished == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: package
+          path: interaqt-*.tgz
+          if-no-files-found: error
+
+  # 与 pack 分开：只有这里能换取发布凭据，而这里不安装依赖、不运行仓库代码。
+  publish:
+    needs: pack
+    if: needs.pack.outputs.unpublished == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: npm-release
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: package
+      # Trusted Publishing 需要 npm >= 11.5.1，Node 24 自带。
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - run: npm publish ./interaqt-*.tgz
